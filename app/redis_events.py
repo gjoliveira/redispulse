@@ -33,6 +33,32 @@ def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
+# Latency percentiles exposed by Q9/Q10, as (output field, quantile) pairs.
+LATENCY_PERCENTILES = (
+    ("p50_latency_ms", 0.50),
+    ("p95_latency_ms", 0.95),
+    ("p99_latency_ms", 0.99),
+)
+
+
+def _percentile(values: list[float], q: float) -> float:
+    """Exact percentile of a sorted list, linear interpolation (R-7).
+
+    This is the method used by NumPy's default ``percentile`` and by
+    common monitoring tools: the rank ``(n - 1) * q`` is interpolated
+    between its two neighbouring samples. ``values`` must be sorted
+    ascending and non-empty.
+    """
+    n = len(values)
+    if n == 1:
+        return values[0]
+
+    rank = (n - 1) * q
+    low = int(rank)
+    high = min(low + 1, n - 1)
+    return values[low] + (values[high] - values[low]) * (rank - low)
+
+
 class RedisEventStore:
     def __init__(self, client: redis.Redis):
         self.client = client
@@ -368,13 +394,59 @@ class RedisEventStore:
         ]
 
     
+    def _latency_percentiles(
+        self,
+        version_id: str,
+        current_minute_ms: int,
+        window_minutes: int,
+        count: int,
+    ) -> dict:
+        """Latency percentiles for a version over the metric window.
+
+        Percentiles are non-additive, so (unlike the count/error/latency
+        sums kept in the per-minute buckets) they cannot be derived from
+        the maintained aggregates. They are computed on demand from the
+        raw event latencies in the Search index, over exactly the minutes
+        the bucket window covers, so the sample matches ``count``.
+        """
+        labels = [name for name, _ in LATENCY_PERCENTILES]
+
+        if count <= 0:
+            return {name: None for name in labels}
+
+        start_ms = current_minute_ms - (window_minutes - 1) * MINUTE_MS
+        end_ms = current_minute_ms + MINUTE_MS - 1
+
+        safe_version = re.sub(r"([^A-Za-z0-9_])", r"\\\1", version_id)
+
+        query = (
+            Query(
+                f"@version_id:{{{safe_version}}} "
+                f"@timestamp_ms:[{start_ms} {end_ms}]"
+            )
+            .return_fields("latency_ms")
+            .paging(0, count)
+            .dialect(2)
+        )
+
+        results = self.client.ft("idx:events").search(query)
+        values = sorted(float(doc.latency_ms) for doc in results.docs)
+
+        if not values:
+            return {name: None for name in labels}
+
+        return {
+            name: _percentile(values, q)
+            for name, q in LATENCY_PERCENTILES
+        }
+
     def get_metrics(
         self,
         version_id: str,
         window_minutes: int = 5,
         end_ms: int | None = None,
     ) -> dict:
-    
+
 
         if window_minutes not in (5, 15, 60):
             raise ValueError("Invalid monitoring window")
@@ -414,6 +486,9 @@ class RedisEventStore:
             "error_rate": errors / total if total else 0.0,
             "average_latency_ms": latency_sum / total if total else None,
             "throughput_rps": total / (window_minutes * 60),
+            **self._latency_percentiles(
+                version_id, current_minute, window_minutes, total
+            ),
         }
 
     

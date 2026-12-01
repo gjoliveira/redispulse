@@ -164,20 +164,46 @@ def test_search_errors_by_keyword(store, uid, model, version, add_version,
 
 # --- metrics ------------------------------------------------------------------
 
+@pytest.mark.usefixtures("search_index")
 def test_get_metrics(store, version, make_event, now):
     for status, latency in [("success", 100), ("success", 200),
                             ("success", 300), ("error", 1400)]:
         store.ingest_event(make_event(status, latency_ms=latency))
 
-    assert store.get_metrics(version.version_id, 5, end_ms=now) == {
+    metrics = store.get_metrics(version.version_id, 5, end_ms=now)
+    assert metrics == {
         "request_count": 4,
         "error_count": 1,
         "error_rate": 0.25,
         "average_latency_ms": 500.0,
         "throughput_rps": 4 / 300,
+        # Exact R-7 percentiles of [100, 200, 300, 1400].
+        "p50_latency_ms": pytest.approx(250.0),
+        "p95_latency_ms": pytest.approx(1235.0),
+        "p99_latency_ms": pytest.approx(1367.0),
     }
     with pytest.raises(ValueError):
         store.get_metrics(version.version_id, 10)
+
+
+@pytest.mark.usefixtures("search_index")
+def test_metrics_percentiles_respect_window(store, version, make_event, now):
+    for lat in (100.0, 200.0, 300.0):
+        store.ingest_event(make_event(latency_ms=lat))
+
+    # A far-older, very slow event that falls outside the 5-min window.
+    store.ingest_event(
+        make_event(latency_ms=9999.0, timestamp_ms=now - 30 * MINUTE_MS)
+    )
+
+    m = store.get_metrics(version.version_id, 5, end_ms=now)
+
+    assert m["request_count"] == 3  # the outlier is outside the window
+    # Exact R-7 percentiles of the in-window [100, 200, 300].
+    assert m["p50_latency_ms"] == pytest.approx(200.0)
+    assert m["p95_latency_ms"] == pytest.approx(290.0)
+    # The out-of-window outlier must not leak into the percentiles.
+    assert m["p99_latency_ms"] < 9999.0
 
 
 def test_metrics_distinguish_idle_and_unknown_versions(
@@ -188,6 +214,8 @@ def test_metrics_distinguish_idle_and_unknown_versions(
     assert store.get_metrics(idle.version_id, 5, end_ms=now) == {
         "request_count": 0, "error_count": 0, "error_rate": 0.0,
         "average_latency_ms": None, "throughput_rps": 0.0,
+        "p50_latency_ms": None, "p95_latency_ms": None,
+        "p99_latency_ms": None,
     }
     with pytest.raises(ValueError, match="Version does not exist"):
         store.get_metrics("no-such-version", 5, end_ms=now)
@@ -195,6 +223,7 @@ def test_metrics_distinguish_idle_and_unknown_versions(
         store.compare_versions(idle.version_id, "no-such-version")
 
 
+@pytest.mark.usefixtures("search_index")
 def test_metrics_use_event_timestamp_not_ingestion_time(
     r, store, version, make_event, now
 ):
