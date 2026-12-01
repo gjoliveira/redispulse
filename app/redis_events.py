@@ -174,8 +174,14 @@ class RedisEventStore:
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100")
 
+        seconds, microseconds = self.client.time()
+        now_ms = seconds * 1000 + microseconds // 1000
+        cutoff_ms = now_ms - 86_400_000
+        
+        
         entries = self.client.xrevrange(
             f"events:{version_id}",
+            min=f"({cutoff_ms}-0",
             count=limit,
         )
 
@@ -183,7 +189,6 @@ class RedisEventStore:
             InferenceEvent.model_validate(data)
             for _, data in entries
         ]
-
     
     def ensure_search_index(self) -> None:
         # Avoid creating the same index twice.
@@ -206,7 +211,6 @@ class RedisEventStore:
         )
 
 
-     
     def filter_events(
         self,
         version_id: str,
@@ -215,8 +219,8 @@ class RedisEventStore:
         status: str | None = None,
         min_latency_ms: float | None = None,
         limit: int = 100,
-    ) -> list[InferenceEvent]:
-  
+        fields: list[str] | None = None,
+    ) -> list[InferenceEvent] | list[dict]:
 
         if start_ms > end_ms:
             raise ValueError("Invalid time interval")
@@ -229,6 +233,23 @@ class RedisEventStore:
 
         if min_latency_ms is not None and min_latency_ms < 0:
             raise ValueError("Invalid latency")
+
+        allowed_fields = {
+            "request_id",
+            "model_id",
+            "version_id",
+            "timestamp_ms",
+            "input_tokens",
+            "output_tokens",
+            "latency_ms",
+            "status",
+            "error_type",
+            "error_message",
+        }
+
+        if fields is not None:
+            if not fields or any(field not in allowed_fields for field in fields):
+                raise ValueError("Invalid projection fields")
 
         safe_version = re.sub(
             r"([^A-Za-z0-9_])", r"\\\1", version_id
@@ -249,15 +270,28 @@ class RedisEventStore:
 
         query = (
             Query(" ".join(filters))
-            .no_content()
             .sort_by("timestamp_ms", asc=False)
             .paging(0, limit)
             .dialect(2)
         )
 
+        if fields is not None:
+            query = query.return_fields(*fields)
+        else:
+            query = query.no_content()
+
         results = self.client.ft("idx:events").search(query)
 
-        # Each result contains the matching Redis key.
+        if fields is not None:
+            return [
+                {
+                    field: getattr(doc, field)
+                    for field in fields
+                    if hasattr(doc, field)
+                }
+                for doc in results.docs
+            ]
+
         event_keys = [doc.id for doc in results.docs]
 
         with self.client.pipeline() as pipe:
@@ -271,7 +305,7 @@ class RedisEventStore:
             if data
         ]
 
-    
+        
     def search_errors(
         self,
         keyword: str,
@@ -356,11 +390,16 @@ class RedisEventStore:
             for i in range(window_minutes)
         ]
 
-        # Read all metric buckets.
+        # Check the version and read all metric buckets in one
+        # transaction, so an unknown version is not reported as idle.
         with self.client.pipeline() as pipe:
+            pipe.exists(f"version:{version_id}")
             for key in keys:
                 pipe.hgetall(key)
-            buckets = pipe.execute()
+            version_exists, *buckets = pipe.execute()
+
+        if not version_exists:
+            raise ValueError("Version does not exist")
 
         total = sum(int(b.get("total", 0)) for b in buckets)
         errors = sum(int(b.get("errors", 0)) for b in buckets)

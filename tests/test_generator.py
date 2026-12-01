@@ -1,7 +1,7 @@
 
 import unittest
 
-from simulator.generator import generate_events
+from simulator.generator import ERRORS, generate_events
 
 
 class TestGenerator(unittest.TestCase):
@@ -39,9 +39,31 @@ class TestGenerator(unittest.TestCase):
 
         for event in events:
             if event.status == "error":
-                self.assertIsNotNone(event.error_type)
+                self.assertIn((event.error_type, event.error_message), ERRORS)
             else:
                 self.assertIsNone(event.error_type)
+                self.assertIsNone(event.error_message)
+
+    def test_error_messages_are_deterministic_and_varied(self):
+        first = generate_events("conversation", limit=200)
+        second = generate_events("conversation", limit=200)
+
+        messages = [e.error_message for e in first if e.status == "error"]
+
+        self.assertEqual(
+            messages,
+            [e.error_message for e in second if e.status == "error"],
+        )
+        self.assertGreater(len(set(messages)), 1)
+
+    def test_run_id_makes_request_ids_unique_across_runs(self):
+        run_a = generate_events("code", limit=10, run_id="runa")
+        run_b = generate_events("code", limit=10, run_id="runb")
+
+        self.assertEqual(run_a[0].request_id, "runa-code-00001")
+        self.assertFalse(
+            {e.request_id for e in run_a} & {e.request_id for e in run_b}
+        )
 
 
 if __name__ == "__main__":

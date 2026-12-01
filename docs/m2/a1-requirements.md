@@ -42,8 +42,6 @@ Each event contains:
 - Unique request ID
 - Model ID and version ID
 - Timestamp
-- Prediction
-- Optional confidence
 - Latency in milliseconds
 - Success or error status
 - Optional error type and error message

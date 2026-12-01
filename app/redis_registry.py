@@ -2,12 +2,34 @@
 import redis
 from app.schemas import Model, ModelVersion
 
+# Set of all model IDs, maintained with the model Hashes (like
+# versions:<model_id> for versions), so models can be listed without
+# scanning the keyspace.
+MODELS_KEY = "models"
+
 
 class RedisRegistry:
     def __init__(self, client: redis.Redis):
         self.client = client
 
-    
+    def list_models(self) -> list[Model]:
+        model_ids = self.client.smembers(MODELS_KEY)
+
+        with self.client.pipeline() as pipe:
+            for model_id in model_ids:
+                pipe.hgetall(f"model:{model_id}")
+            records = pipe.execute()
+
+        models = [Model.model_validate(data) for data in records if data]
+        return sorted(models, key=lambda m: m.model_id)
+
+    def get_version(self, version_id: str) -> ModelVersion | None:
+        data = self.client.hgetall(f"version:{version_id}")
+
+        if not data:
+            return None
+
+        return ModelVersion.model_validate(data)
 
     def get_model(self, model_id: str) -> Model | None:
         key = f"model:{model_id}"
@@ -39,6 +61,7 @@ class RedisRegistry:
                         key,
                         mapping=model.model_dump(),
                     )
+                    pipe.sadd(MODELS_KEY, model.model_id)
 
                     pipe.execute()
                     return True
@@ -105,7 +128,10 @@ class RedisRegistry:
             if data:
                 versions.append(ModelVersion.model_validate(data))
 
-        return sorted(versions, key=lambda v: v.version_id)
+        return sorted(
+                versions,
+                key=lambda v: (-v.created_at_ms, v.version_id)
+            )
 
     
     def _update_hash(self, key: str, updates: dict, schema):
@@ -249,6 +275,7 @@ class RedisRegistry:
                     pipe.multi()
                     pipe.delete(model_key)
                     pipe.delete(versions_key)
+                    pipe.srem(MODELS_KEY, model_id)
                     pipe.execute()
 
                     return True

@@ -31,6 +31,14 @@ def test_update_and_archive_model(registry, model):
 def test_delete_unused_model(r, registry, model):
     assert registry.delete_model(model.model_id) is True
     assert not r.exists(f"model:{model.model_id}")
+    assert not r.sismember("models", model.model_id)
+
+
+def test_list_models_and_get_version(r, registry, model, version):
+    assert r.sismember("models", model.model_id)
+    assert model in registry.list_models()
+    assert registry.get_version(version.version_id) == version
+    assert registry.get_version("no-such-version") is None
 
 
 def test_delete_model_in_use_is_rejected(r, registry, uid, model, version):
@@ -45,14 +53,25 @@ def test_delete_model_in_use_is_rejected(r, registry, uid, model, version):
     with pytest.raises(ValueError, match="inference history"):
         registry.delete_model(other.model_id)
 
-
 def test_create_and_list_versions(r, registry, model, add_version):
-    b = add_version(model.model_id, "v2")
     a = add_version(model.model_id, "v1")
+    b = add_version(model.model_id, "v2")
 
-    assert registry.list_versions(model.model_id) == [a, b]
-    assert r.smembers(f"versions:{model.model_id}") == {a.version_id, b.version_id}
+    # Explicit timestamps to verify chronological ordering
+    r.hset(f"version:{a.version_id}", "created_at_ms", 1000)
+    r.hset(f"version:{b.version_id}", "created_at_ms", 2000)
 
+    versions = registry.list_versions(model.model_id)
+
+    assert [v.version_id for v in versions] == [
+        b.version_id,
+        a.version_id,
+    ]
+
+    assert r.smembers(f"versions:{model.model_id}") == {
+        a.version_id,
+        b.version_id,
+    }
 
 def test_create_version_rejects_duplicates_and_missing_parent(
     r, registry, uid, model, version

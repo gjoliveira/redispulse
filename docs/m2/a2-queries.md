@@ -6,7 +6,7 @@ This document defines the application operations and access patterns required by
 
 Each query specifies its purpose, inputs, conditions, output, ordering, read/write classification, expected frequency, and result size.
 
-Queries are described independently of Redis structures and commands. The physical database design and operation-cost analysis are Student 2's responsibilities.
+Queries are described independently of Redis structures and commands.
 
 All frequencies and result sizes are design assumptions, not measured results.
 

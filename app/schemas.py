@@ -19,6 +19,14 @@ class ModelVersion(BaseModel):
     status: Literal["active", "archived"] = "active"
 
 
+class ModelUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+
+class VersionUpdate(BaseModel):
+    version_label: str
+
 
 class InferenceEvent(BaseModel):
     request_id: str

@@ -66,6 +66,15 @@ latency_ms = (100 + 0.02 * input_tokens + 6 * output_tokens)
 
 The random variation is uniform between 0.9 and 1.1.
 
+Failed requests receive, in turn, one of four fixed error
+types and messages (`timeout`, `rate_limit`,
+`context_length`, `server_error`; see `ERRORS` in the
+generator), so error keyword search has text to match.
+
+Request IDs have the form `<run_id>-<workload>-<n>`
+(e.g. `3f9a1c2e-code-00001`). The run ID is optional in the
+generator and always set by the ingestion script.
+
 Timestamps are shifted so that the last request of a
 generated batch is close to the current time, while the
 gaps between requests from the trace are preserved.
@@ -81,7 +90,7 @@ measured Azure service characteristics.
 | Input and output tokens | Azure trace |
 | Model/version assignment | Simulator |
 | Latency | Simulator |
-| Success/failure and error type | Simulator |
+| Success/failure, error type and message | Simulator |
 | Request ID | Simulator |
 
 Metrics computed from these events must not be presented
@@ -94,20 +103,18 @@ trace has no predictions or labels.
 `data/sample/events.jsonl` holds a fixed baseline of 200
 generated events (100 conversation, 100 code-generation),
 shared by both project members for design examples and
-early testing.
+early testing. It was produced by an earlier generator
+version (no run ID, no error messages).
 
 ### Known limitations
 
-- Request IDs (`conversation-00001`, ...) repeat across
-  generator runs. Redis permanently remembers ingested
-  request IDs, so a second run cannot be ingested into the
-  same Redis instance.
 - Redis only accepts events whose timestamps fall within the
   last 24 hours. The fixed sample file therefore serves as
   a reference, not as live ingestion input.
-- Generated failures have an `error_type` but no
-  `error_message`, so error keyword search has nothing to
-  match on in simulated data.
+- Every ingestion run places its events in the period just
+  before it starts (about an hour for the full traces).
+  Runs made close together therefore overlap in time, and
+  their requests add up in the same metric minutes.
 - Both workloads use the same default random seed, so their
   random patterns are correlated.
 - Versions receive alternating requests rather than identical
@@ -120,6 +127,8 @@ early testing.
 - Load Azure LLM inference traces from CSV
 - Validate model, version, and inference event schemas
 - Generate simulated inference events
+- Initialize Redis (models, versions, search index) and
+  ingest simulated events with two scripts
 - Store models, versions and inference events in Redis
 - Search and filter events with Redis Search
 - Aggregate monitoring metrics and compare versions
@@ -127,16 +136,17 @@ early testing.
 - Run automated tests against an isolated Redis
 - Run Redis and FastAPI with Docker Compose
 - Check API and Redis connectivity
+- Expose models, versions, events, search, metrics and
+  version comparison through a REST API
 
-The FastAPI query endpoints and the dashboard are not
-implemented yet.
+The dashboard is not implemented yet.
 
 ## Project structure
 
 ```text
 redispulse/
 ├── app/
-│   ├── main.py            # FastAPI app (health check)
+│   ├── main.py            # FastAPI REST API
 │   ├── schemas.py
 │   ├── redis_registry.py  # models and versions
 │   └── redis_events.py    # events, search, metrics, retention
@@ -147,6 +157,9 @@ redispulse/
 │   └── sample/
 │       └── events.jsonl   # shared baseline of 200 events
 ├── docs/                  # M1/M2 documentation
+├── scripts/
+│   ├── init_db.py         # register models/versions, create index
+│   └── ingest_events.py   # generate and ingest simulated events
 ├── simulator/
 │   ├── generator.py
 │   └── trace_loader.py
@@ -186,13 +199,101 @@ Expected filenames:
 
 The original CSV files are excluded from Git.
 
-### Generate inference events
+### Initialize and populate Redis
 
-From the project root, with the Python environment active:
+From the project root, with the Python environment active
+and Redis running (`docker compose up -d`). The scripts
+connect to `REDIS_URL` (default `redis://localhost:6379`)
+and never delete existing data.
+
+```bash
+# Register the models and versions from config/models.json
+# and create the Redis Search index. Safe to run repeatedly.
+python -m scripts.init_db
+
+# Generate events from the Azure traces and ingest them
+# (1000 requests per workload by default).
+python -m scripts.ingest_events
+python -m scripts.ingest_events --limit 20000   # full traces
+python -m scripts.ingest_events --workload code --run-id demo1
+```
+
+Each ingestion run uses a new random run ID as the
+request-ID prefix, so it can be repeated against the same
+Redis. Re-using a `--run-id` is safe: Redis rejects those
+events as duplicates, and the script reports them.
+
+To only print a few generated events without Redis:
 
 ```bash
 python -m simulator.generator
 ```
+
+## API
+
+With Docker Compose running, the API is at
+`http://localhost:8001`. Interactive documentation is at
+http://localhost:8001/docs. The API creates the search index
+at startup if it is missing.
+
+| Method | Path | Purpose | Query |
+|---|---|---|---|
+| GET | `/health` | API and Redis status | |
+| GET | `/models` | List models | Q1 |
+| POST | `/models` | Register a model | Q1 |
+| GET | `/models/{model_id}` | Get a model | Q1 |
+| PATCH | `/models/{model_id}` | Update `name` / `description` | Q3 |
+| POST | `/models/{model_id}/archive` | Archive a model | Q3 |
+| DELETE | `/models/{model_id}` | Delete an unused model | Q3 |
+| GET | `/models/{model_id}/versions` | List a model's versions | Q2 |
+| POST | `/versions` | Register a version | Q2 |
+| GET | `/versions/{version_id}` | Get a version | Q2 |
+| PATCH | `/versions/{version_id}` | Update `version_label` | Q3 |
+| POST | `/versions/{version_id}/archive` | Archive a version | Q3 |
+| DELETE | `/versions/{version_id}` | Delete an unused version | Q3 |
+| POST | `/events` | Ingest one inference event | Q4 |
+| GET | `/events/{request_id}` | Get an event | Q5 |
+| GET | `/versions/{version_id}/events?limit=10` | Latest events of a version | Q6 |
+| GET | `/events?version_id=&start_ms=&end_ms=[&status=&min_latency_ms=&limit=]` | Filter events | Q7 |
+| GET | `/errors?keyword=[&version_id=&start_ms=&end_ms=&limit=]` | Search error messages | Q8 |
+| GET | `/versions/{version_id}/metrics?window=5` | Metrics for 5, 15 or 60 minutes | Q9 |
+| GET | `/compare?version_a=&version_b=&window=5` | Compare two versions | Q10 |
+
+Errors: `404` for unknown models, versions or events; `409`
+for duplicates and for deleting records that are still in
+use (versions or inference history); `422` for invalid
+input, including events for unknown or archived versions
+and timestamps outside the last 24 hours.
+
+Examples (after `init_db` and `ingest_events`):
+
+```bash
+curl localhost:8001/models
+curl localhost:8001/models/llm-conversation/versions
+curl "localhost:8001/versions/conv-v1/events?limit=5"
+curl "localhost:8001/versions/conv-v1/metrics?window=15"
+curl "localhost:8001/compare?version_a=conv-v1&version_b=conv-v2&window=60"
+curl "localhost:8001/errors?keyword=timeout&version_id=conv-v1&limit=5"
+
+NOW=$(date +%s000)
+curl "localhost:8001/events?version_id=conv-v1&start_ms=$((NOW-3600000))&end_ms=$NOW&status=error&min_latency_ms=1000"
+
+curl -X POST localhost:8001/events -H 'content-type: application/json' -d "{
+  \"request_id\": \"manual-1\", \"model_id\": \"llm-conversation\",
+  \"version_id\": \"conv-v2\", \"timestamp_ms\": $NOW,
+  \"input_tokens\": 120, \"output_tokens\": 40, \"latency_ms\": 512.5,
+  \"status\": \"error\", \"error_type\": \"timeout\",
+  \"error_message\": \"Upstream timeout after 30 seconds\"}"
+curl localhost:8001/events/manual-1
+```
+
+Models are listed from the `models` Set, which is
+maintained when models are created or deleted. Re-running
+`python -m scripts.init_db` adds configured models that
+already exist but are missing from the Set (it only adds Set
+members and never changes model data). Other models created
+before the Set was introduced are not listed, although they
+remain accessible by ID.
 
 ### Run tests
 
@@ -216,8 +317,9 @@ docker compose -f compose.test.yaml down
 
 ## Project status
 
-The data simulator, the Redis database design (M2)
-and the Redis data layer are implemented.
+The data simulator, the Redis database design (M2),
+the Redis data layer, the initialization and ingestion
+scripts, and the REST API are implemented.
 
-The API query endpoints and the monitoring dashboard
-are planned for subsequent development stages.
+The monitoring dashboard is planned for a subsequent
+development stage.

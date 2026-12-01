@@ -39,8 +39,6 @@ classDiagram
     class InferenceEvent {
         +String request_id
         +Timestamp timestamp
-        +String prediction
-        +Float confidence
         +Float latency_ms
         +EventStatus status
         +String error_type
@@ -115,8 +113,6 @@ Represents one simulated inference request associated with a specific model vers
 |---|---|---|
 | request_id | Unique request identifier | Required |
 | timestamp | Time of the simulated inference event | Required |
-| prediction | Simulated inference result | Required |
-| confidence | Optional simulated confidence value | Optional |
 | latency_ms | Simulated inference latency in milliseconds | Nonnegative |
 | status | Request outcome | success or error |
 | error_type | Type of inference error | Optional |

@@ -176,12 +176,23 @@ def test_get_metrics(store, version, make_event, now):
         "average_latency_ms": 500.0,
         "throughput_rps": 4 / 300,
     }
-    assert store.get_metrics("no-such-version", 5, end_ms=now) == {
+    with pytest.raises(ValueError):
+        store.get_metrics(version.version_id, 10)
+
+
+def test_metrics_distinguish_idle_and_unknown_versions(
+    store, model, add_version, now
+):
+    idle = add_version(model.model_id, "idle")
+
+    assert store.get_metrics(idle.version_id, 5, end_ms=now) == {
         "request_count": 0, "error_count": 0, "error_rate": 0.0,
         "average_latency_ms": None, "throughput_rps": 0.0,
     }
-    with pytest.raises(ValueError):
-        store.get_metrics(version.version_id, 10)
+    with pytest.raises(ValueError, match="Version does not exist"):
+        store.get_metrics("no-such-version", 5, end_ms=now)
+    with pytest.raises(ValueError, match="Version does not exist"):
+        store.compare_versions(idle.version_id, "no-such-version")
 
 
 def test_metrics_use_event_timestamp_not_ingestion_time(
@@ -196,14 +207,14 @@ def test_metrics_use_event_timestamp_not_ingestion_time(
     assert store.get_metrics(version.version_id, 15)["request_count"] == 1
 
 
-def test_metrics_windows_cover_the_last_n_minutes(r, store, uid, now):
+def test_metrics_windows_cover_the_last_n_minutes(r, store, version, now):
     end = bucket(now)
     # One request in buckets 0, 4, 5, 14, 15, 59 and 60 minutes ago.
     for minutes_ago in (0, 4, 5, 14, 15, 59, 60):
-        r.hset(f"metrics:{uid}-v:{end - minutes_ago * MINUTE_MS}",
+        r.hset(f"metrics:{version.version_id}:{end - minutes_ago * MINUTE_MS}",
                mapping={"total": 1, "latency_sum_ms": 10})
 
-    counts = {w: store.get_metrics(f"{uid}-v", w)["request_count"]
+    counts = {w: store.get_metrics(version.version_id, w)["request_count"]
               for w in (5, 15, 60)}
 
     assert counts == {5: 2, 15: 4, 60: 6}
@@ -273,3 +284,31 @@ def test_expired_event_keeps_markers_and_cannot_be_replayed(
     assert r.xlen(f"events:{version.version_id}") == 1
     with pytest.raises(ValueError, match="inference history"):
         registry.delete_version(version.version_id)
+
+
+def test_get_latest_events_excludes_expired_stream_entries(
+    r, store
+):
+    seconds, microseconds = r.time()
+    now_ms = seconds * 1000 + microseconds // 1000
+
+    old_ms = now_ms - 25 * 60 * 60 * 1000
+
+    r.xadd(
+        "events:retention-test",
+        {
+            "request_id": "expired-request",
+            "model_id": "test-model",
+            "version_id": "retention-test",
+            "timestamp_ms": old_ms,
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "latency_ms": 400.0,
+            "status": "success",
+        },
+        id=f"{old_ms}-0",
+    )
+
+    events = store.get_latest_events("retention-test")
+
+    assert events == []
