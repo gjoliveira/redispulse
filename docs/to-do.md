@@ -1,5 +1,6 @@
 RedisPulse — To-do
 Remaining work
+- [ ] Fix: Average latency -> P95/median/etc 
 - [ ] Native Redis queries: Add reproducible Redis CLI scripts covering Q1–Q11, including search, projection, and aggregation.
 - [ ] Web UI: Build a minimal dashboard using the existing FastAPI endpoints (models, versions, events, metrics, comparisons).
 - [ ] Continuous replay: Extend the simulator to ingest events progressively, with configurable rate and a clear stop mechanism.
