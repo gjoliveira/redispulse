@@ -1,6 +1,6 @@
 RedisPulse — To-do
 Remaining work
-- [ ] Fix: Average latency -> P95/median/etc 
+- [x] Fix: Average latency -> P95/median/etc (added p50/p95/p99, on-demand from the Search index; see a4-redis-design.md §5.2.1 and §5.6)
 - [ ] Native Redis queries: Add reproducible Redis CLI scripts covering Q1–Q11, including search, projection, and aggregation.
 - [ ] Web UI: Build a minimal dashboard using the existing FastAPI endpoints (models, versions, events, metrics, comparisons).
 - [ ] Continuous replay: Extend the simulator to ingest events progressively, with configurable rate and a clear stop mechanism.
@@ -9,5 +9,5 @@ Remaining work
 - [ ] Deliverables: Prepare the short report, demo video, and presentation.
 Current state
 - Redis data layer, FastAPI, batch ingestion, and projection implemented.
-- 50 automated tests passing (reported); edge-case fixes complete.
+- 51 automated tests passing; edge-case fixes complete.
 - Avoid changing Q10 comparison output unless requirements change.

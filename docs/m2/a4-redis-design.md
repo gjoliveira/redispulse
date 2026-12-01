@@ -295,6 +295,17 @@ Required metrics are:
 - Error rate.
 - Throughput.
 - Average latency.
+- Latency percentiles (p50, p95, p99).
+
+These split into two families with different algebraic properties, and
+RedisPulse serves each from the structure that suits it (Section 5.2):
+
+- **Additive metrics** (counts, latency sum, and the average and
+  throughput derived from them) can be combined across minute buckets by
+  summation, and are served from maintained aggregates.
+- **Distribution metrics** (percentiles) are **not additive** — the p95
+  of two minutes cannot be recovered from their individual p95 values —
+  and are computed on demand from the raw event latencies.
 
 ### 5.1 Selected Approach: Maintained Aggregates
 
@@ -369,11 +380,39 @@ For a selected window:
 
 `throughput = request_count / window_duration_seconds`
 
-For windows without requests, counts and rates are reported as zero, while average latency is unavailable.
+For windows without requests, counts and rates are reported as zero, while average latency and percentiles are unavailable.
 
-The application reads the relevant minute Hashes and combines their stored counters rather than scanning individual inference events.
+The additive metrics above are produced by reading the relevant minute Hashes and combining their stored counters, rather than scanning individual inference events.
 
-Q10 calculates the same metrics for two versions using identical time boundaries.
+### 5.2.1 Latency Percentiles
+
+Percentiles (p50, p95, p99) require the latency *distribution*, which a
+per-minute sum does not preserve: two minutes with the same
+`latency_sum_ms` can have very different tails. Because percentiles are
+not additive, they cannot be derived from the maintained aggregates and
+are instead computed **on demand** at query time.
+
+RedisPulse reuses the `idx:events` Search index — already maintained for
+filtering (Q7) and error search (Q8) — rather than storing any new
+percentile structure. For the requested version and window it retrieves
+the event latencies over exactly the minutes the bucket window covers
+(so the sample matches `request_count`), then computes exact percentiles
+by linear interpolation (the R-7 method used by NumPy's default
+`percentile`):
+
+```redis
+FT.SEARCH idx:events "@version_id:{conv\-v1} @timestamp_ms:[<start> <end>]" RETURN 1 latency_ms LIMIT 0 <request_count> DIALECT 2
+```
+
+This keeps ingestion untouched and storage unchanged, at the cost of
+reading the window's latencies on each query. The cost is bounded by the
+window: at the assumed rate (about 1–10 events/s) a 60-minute window
+holds at most a few thousand latencies, so the read is cheap and the
+result is exact. The chosen alternatives (Section 5.6) become preferable
+only under larger windows, much higher event volumes, or high query
+frequency.
+
+Q10 calculates the same metrics — additive aggregates and on-demand percentiles — for two versions using identical time boundaries.
 
 The initial implementation uses minute-aligned monitoring windows. For example, a five-minute query includes the current minute bucket and the preceding four minute buckets.
 
@@ -426,6 +465,51 @@ For the initial workload, RedisPulse does not require this additional specializa
 **Decision:** Use maintained per-minute Hash aggregates.
 
 This supports Q9 and Q10 while preserving historical metrics independently of raw events.
+
+### 5.6 Alternatives for Latency Percentiles
+
+The additive metrics are settled by Section 5.5. Percentiles need a
+separate analysis because, being non-additive, they cannot reuse the
+minute-sum aggregates. Each candidate below illustrates a different Redis
+capability, and they trade off along two axes: *exact vs. approximate*
+and *pre-aggregated (work on write) vs. on-demand (work on read)*.
+
+| Option | Redis technique | Exact? | Work | Write cost | Read cost | Memory |
+|---|---|---|---|---|---|---|
+| **A — `FT.SEARCH` + client compute** *(chosen)* | Secondary index (Search) | Yes | On-demand | None | Read K latencies | None (reuses index) |
+| **B — `FT.AGGREGATE … REDUCE QUANTILE`** | Search aggregation pipeline | Approx | On-demand | None | Server-side over K | None |
+| **C — t-digest per bucket** | Probabilistic sketch (`TDIGEST`) | Approx | Pre-aggregated | +1 per event | `TDIGEST.MERGE` over minutes | Low, bounded |
+| **D — Sorted Set per bucket + rank** | Sorted Sets (`ZADD`/`ZUNIONSTORE`/`ZRANGE`) | Yes | Pre + combine | +1 per event | Union over window, O(N) | High (every latency) |
+| **E — Fixed-bin histogram in Hash** | Hash counters (`HINCRBY` bins) | Approx | Pre-aggregated | +1 per event | O(bins) | Minimal, additive |
+| **F — Redis Time Series** | Time series | — | — | — | — | No native arbitrary percentile |
+
+Notes:
+
+- **B** is the server-side variant of the chosen approach: the Search
+  engine computes the quantile with an internal sketch, trading exactness
+  for less data transferred to the application.
+- **C** is the production answer for high-volume percentiles: sketches
+  are mergeable and use constant memory, at the price of an extra write
+  per event and approximate results.
+- **D** keeps the latency as the sorted-set score; because each
+  `request_id` lives in exactly one minute set, a union over the window
+  preserves scores, and the percentile is read by rank. Exact, but it
+  stores every latency a second time.
+- **E** turns percentiles into an additive problem on purpose: per-minute
+  bin counters sum across the window like `total` does, and the
+  percentile is interpolated within the crossing bin. Cheap and tiny, but
+  resolution is limited by the bin edges.
+- **F** is rejected specifically for percentiles: `TS.RANGE … AGGREGATION`
+  offers `avg`, `sum`, `min`, `max`, `count`, `std`, and `var`, but no
+  arbitrary-percentile aggregator, so it cannot serve p95/p99 natively.
+
+**Decision:** Compute percentiles on demand from the Search index
+(Option A). For the project's constraints — windows ≤ 60 minutes,
+exactness required, no added ingestion cost, and reuse of an index that
+already exists — this is the best fit. Options C, D, and E become
+preferable under larger windows, much higher event volumes, or high read
+frequency, and are retained here as the justified alternatives rather
+than as implemented components.
 
 ## 6. Ingestion, Consistency, and Retention
 

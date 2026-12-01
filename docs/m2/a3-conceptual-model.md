@@ -189,6 +189,7 @@ RedisPulse calculates operational metrics from inference activity.
 | Error rate | Error count / request count |
 | Throughput | Request count / window duration in seconds |
 | Average latency | Sum of request latencies / request count |
+| Latency percentiles | p50, p95, and p99 of request latencies in a window |
 
 Supported monitoring windows:
 
@@ -196,7 +197,7 @@ Supported monitoring windows:
 - Last 15 minutes.
 - Last 60 minutes.
 
-For a window containing no requests, counts and rates are reported as zero, while average latency is unavailable.
+For a window containing no requests, counts and rates are reported as zero, while average latency and percentiles are unavailable.
 
 These values are derived data. Their physical storage and maintenance are part of Student 2's Redis design.
 

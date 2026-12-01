@@ -131,7 +131,8 @@ version (no run ID, no error messages).
   ingest simulated events with two scripts
 - Store models, versions and inference events in Redis
 - Search and filter events with Redis Search
-- Aggregate monitoring metrics and compare versions
+- Aggregate monitoring metrics, including latency percentiles
+  (p50/p95/p99), and compare versions
 - Apply event and metrics retention
 - Run automated tests against an isolated Redis
 - Run Redis and FastAPI with Docker Compose

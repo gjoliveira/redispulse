@@ -16,7 +16,7 @@ It serves as a traceability matrix, showing where each requirement is addressed 
 | Key-based lookup | Retrieve models and inference events by unique ID | Q1, Q5 |
 | Attribute-based lookup | Filter events by version, time, status, and latency | Q7 |
 | Multiple aggregates | Calculate several metrics and compare two versions | Q9, Q10 |
-| Aggregation | Request count, error count, error rate, throughput, average latency | Q9, Q10 |
+| Aggregation | Request count, error count, error rate, throughput, average latency, latency percentiles (p50/p95/p99) | Q9, Q10 |
 | Projection | Return selected event fields and metric summaries | Q6–Q10 |
 | Full-text search | Search error messages by keyword | Q8 |
 | Redis-specific functionality | Streams, Hashes, Sets, Redis Search, transactions, and expiration | Q4, Q6–Q11; Redis design |

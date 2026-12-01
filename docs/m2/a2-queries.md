@@ -253,12 +253,16 @@ All frequencies and result sizes are design assumptions, not measured results.
 - Error rate.
 - Throughput (requests/second).
 - Average latency (milliseconds).
+- Latency percentiles p50, p95, and p99 (milliseconds).
 
 **Metric definitions:**
 - Error rate = error count / request count.
 - Average latency = total latency / request count.
 - Throughput = request count / window duration in seconds.
-- For a window with zero requests, counts and rates are zero; average latency is unavailable.
+- Latency percentiles summarise the latency distribution over the
+  window; p95/p99 expose the tail that the average alone hides.
+- For a window with zero requests, counts and rates are zero; average
+  latency and percentiles are unavailable.
 
 **Ordering and limits:** Not applicable.
 
