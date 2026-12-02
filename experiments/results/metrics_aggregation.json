@@ -1,0 +1,78 @@
+{
+  "benchmark": "metrics_aggregation",
+  "description": "Additive window metrics: pre-aggregated vs on-demand",
+  "window_minutes": 60,
+  "env": {
+    "timestamp": "2026-12-02T00:06:16+00:00",
+    "redis_version": "8.12.0",
+    "python_version": "3.13.18",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "reps": 200,
+    "warmup": 20
+  },
+  "rows": [
+    {
+      "n": 1000,
+      "preagg": {
+        "median_us": 894.6,
+        "p95_us": 1105.2,
+        "mean_us": 938.7,
+        "min_us": 763.1
+      },
+      "scan": {
+        "median_us": 10030.0,
+        "p95_us": 11867.8,
+        "mean_us": 10437.1,
+        "min_us": 9219.6
+      },
+      "aggregate": {
+        "median_us": 949.9,
+        "p95_us": 1244.1,
+        "mean_us": 1001.0,
+        "min_us": 792.2
+      }
+    },
+    {
+      "n": 10000,
+      "preagg": {
+        "median_us": 976.3,
+        "p95_us": 1151.0,
+        "mean_us": 1009.5,
+        "min_us": 870.8
+      },
+      "scan": {
+        "median_us": 93294.3,
+        "p95_us": 100135.8,
+        "mean_us": 94933.6,
+        "min_us": 90270.6
+      },
+      "aggregate": {
+        "median_us": 5654.6,
+        "p95_us": 6436.3,
+        "mean_us": 5720.1,
+        "min_us": 5046.8
+      }
+    },
+    {
+      "n": 50000,
+      "preagg": {
+        "median_us": 986.0,
+        "p95_us": 1229.1,
+        "mean_us": 1027.3,
+        "min_us": 867.5
+      },
+      "scan": {
+        "median_us": 492223.2,
+        "p95_us": 534014.5,
+        "mean_us": 495327.3,
+        "min_us": 464944.5
+      },
+      "aggregate": {
+        "median_us": 26590.1,
+        "p95_us": 29706.0,
+        "mean_us": 27289.4,
+        "min_us": 24879.8
+      }
+    }
+  ]
+}

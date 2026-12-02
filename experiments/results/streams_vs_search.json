@@ -1,0 +1,66 @@
+{
+  "benchmark": "streams_vs_search",
+  "description": "Read the latest K events of a version: Stream vs Search",
+  "k": 10,
+  "env": {
+    "timestamp": "2026-12-02T00:03:37+00:00",
+    "redis_version": "8.12.0",
+    "python_version": "3.13.18",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "reps": 200,
+    "warmup": 20
+  },
+  "rows": [
+    {
+      "n": 1000,
+      "stream": {
+        "median_us": 591.4,
+        "p95_us": 841.8,
+        "mean_us": 630.4,
+        "min_us": 470.2
+      },
+      "search": {
+        "median_us": 1374.1,
+        "p95_us": 2181.0,
+        "mean_us": 1517.4,
+        "min_us": 1155.2
+      },
+      "stream_kib": 97.8,
+      "index_inverted_mb": 0.027
+    },
+    {
+      "n": 10000,
+      "stream": {
+        "median_us": 580.1,
+        "p95_us": 1027.9,
+        "mean_us": 671.8,
+        "min_us": 497.1
+      },
+      "search": {
+        "median_us": 2787.9,
+        "p95_us": 3257.1,
+        "mean_us": 2891.8,
+        "min_us": 2541.3
+      },
+      "stream_kib": 913.9,
+      "index_inverted_mb": 0.256
+    },
+    {
+      "n": 50000,
+      "stream": {
+        "median_us": 565.6,
+        "p95_us": 905.1,
+        "mean_us": 621.5,
+        "min_us": 472.0
+      },
+      "search": {
+        "median_us": 9795.7,
+        "p95_us": 11595.0,
+        "mean_us": 9988.6,
+        "min_us": 8778.4
+      },
+      "stream_kib": 4617.6,
+      "index_inverted_mb": 1.279
+    }
+  ]
+}
