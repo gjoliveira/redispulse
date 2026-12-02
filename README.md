@@ -139,18 +139,21 @@ version (no run ID, no error messages).
 - Check API and Redis connectivity
 - Expose models, versions, events, search, metrics and
   version comparison through a REST API
+- Serve a web dashboard for monitoring (metrics, latency
+  timeline, version comparison, error search)
 
-The dashboard is not implemented yet.
+The dashboard is an initial version and may still change.
 
 ## Project structure
 
 ```text
 redispulse/
 ├── app/
-│   ├── main.py            # FastAPI REST API
+│   ├── main.py            # FastAPI REST API + dashboard mount
 │   ├── schemas.py
 │   ├── redis_registry.py  # models and versions
-│   └── redis_events.py    # events, search, metrics, retention
+│   ├── redis_events.py    # events, search, metrics, retention
+│   └── static/            # web dashboard (HTML/CSS/JS, no build)
 ├── config/
 │   └── models.json        # simulated models and versions
 ├── data/
@@ -158,9 +161,11 @@ redispulse/
 │   └── sample/
 │       └── events.jsonl   # shared baseline of 200 events
 ├── docs/                  # M1/M2 documentation
+├── experiments/           # Redis trade-off benchmarks (+ RESULTS.md)
 ├── scripts/
 │   ├── init_db.py         # register models/versions, create index
-│   └── ingest_events.py   # generate and ingest simulated events
+│   ├── ingest_events.py   # generate and ingest simulated events
+│   └── redis_cli/         # native Redis CLI scripts for Q1–Q11
 ├── simulator/
 │   ├── generator.py
 │   └── trace_loader.py
@@ -296,6 +301,33 @@ members and never changes model data). Other models created
 before the Set was introduced are not listed, although they
 remain accessible by ID.
 
+## Dashboard
+
+RedisPulse ships a small web dashboard, served by the same
+FastAPI app (no separate frontend build). It shows per-version
+monitoring metrics (request count, error rate, throughput,
+average latency and p50/p95/p99), a latency timeline of recent
+events, a side-by-side version comparison, recent events, and
+error-message search. A **Live** toggle refreshes it every 5
+seconds.
+
+With Docker Compose running, open:
+
+http://localhost:8001/
+
+(`/` redirects to `/dashboard/`.) It calls the REST endpoints
+above from the same origin, so no extra configuration is needed.
+
+The dashboard only shows **recent** activity, because Redis keeps
+events for 24 hours and the windows are 5/15/60 minutes. If the
+charts are empty, ingest fresh events and reload:
+
+```bash
+python -m scripts.ingest_events
+```
+
+This is an initial version and may change.
+
 ### Run tests
 
 The Redis tests use a separate Redis container on port 6380, so
@@ -315,12 +347,15 @@ docker compose -f compose.test.yaml down
   [queries](docs/m2/a2-queries.md),
   [conceptual model](docs/m2/a3-conceptual-model.md),
   [Redis design](docs/m2/a4-redis-design.md)
+- [Benchmark results](experiments/RESULTS.md) and
+  [native Redis queries](scripts/redis_cli/README.md)
 
 ## Project status
 
 The data simulator, the Redis database design (M2),
 the Redis data layer, the initialization and ingestion
-scripts, and the REST API are implemented.
+scripts, the REST API, and an initial monitoring dashboard
+are implemented.
 
-The monitoring dashboard is planned for a subsequent
-development stage.
+Native Redis CLI scripts (`scripts/redis_cli/`) and trade-off
+benchmarks (`experiments/`) document and measure the design.

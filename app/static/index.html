@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RedisPulse — Monitoring</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="livedot"></span>
+      <h1>RedisPulse</h1>
+      <span class="tagline">LLM inference monitoring</span>
+    </div>
+    <div class="health" id="health">checking…</div>
+  </header>
+
+  <main>
+    <!-- Controls -->
+    <section class="controls card">
+      <label>Version
+        <select id="version"></select>
+      </label>
+      <label>Window
+        <select id="window">
+          <option value="5">5 min</option>
+          <option value="15">15 min</option>
+          <option value="60" selected>60 min</option>
+        </select>
+      </label>
+      <label class="refresh">
+        <input type="checkbox" id="autorefresh"> Live (5s)
+      </label>
+      <button id="refresh" class="btn">Refresh</button>
+      <span class="updated" id="updated"></span>
+    </section>
+
+    <!-- KPI cards -->
+    <section class="cards">
+      <div class="metric card"><div class="label">Requests</div><div class="value" id="m-requests">–</div></div>
+      <div class="metric card"><div class="label">Error rate</div><div class="value" id="m-errorrate">–</div></div>
+      <div class="metric card"><div class="label">Throughput</div><div class="value" id="m-throughput">–</div></div>
+      <div class="metric card"><div class="label">p95 latency</div><div class="value" id="m-p95">–</div></div>
+    </section>
+
+    <!-- Latency timeline -->
+    <section class="card">
+      <h2>Latency timeline — recent events</h2>
+      <div class="chart-wrap">
+        <svg id="chart" viewBox="0 0 600 190" role="img" aria-label="Latency over time"></svg>
+      </div>
+      <div class="chart-legend">
+        <span class="k"><span class="swatch"></span> latency (ms)</span>
+        <span class="k"><span class="swatch err"></span> error</span>
+      </div>
+    </section>
+
+    <!-- Latency distribution -->
+    <section class="card">
+      <h2>Latency distribution</h2>
+      <div class="bars" id="latency-bars"></div>
+    </section>
+
+    <!-- Compare two versions -->
+    <section class="card">
+      <h2>Compare versions</h2>
+      <div class="compare-controls">
+        <label>A <select id="cmp-a"></select></label>
+        <label>B <select id="cmp-b"></select></label>
+        <button id="cmp-run" class="btn">Compare</button>
+      </div>
+      <div class="compare-grid" id="compare"></div>
+    </section>
+
+    <!-- Recent events -->
+    <section class="card">
+      <h2>Recent events</h2>
+      <table class="data" id="events">
+        <thead><tr>
+          <th>Request</th><th>Time</th><th>Latency</th><th>Status</th><th>Error</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <!-- Error search -->
+    <section class="card">
+      <h2>Error search</h2>
+      <div class="search-controls">
+        <input type="text" id="kw" placeholder="keyword, e.g. timeout">
+        <button id="kw-run" class="btn">Search</button>
+      </div>
+      <table class="data" id="errors">
+        <thead><tr>
+          <th>Request</th><th>Version</th><th>Type</th><th>Message</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer>
+    <span>Data is simulated. Metrics are not measured Azure results.</span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

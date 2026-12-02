@@ -2,10 +2,13 @@
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 import redis
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.redis_events import RedisEventStore
 from app.redis_registry import RedisRegistry
@@ -52,7 +55,8 @@ def require_version(version_id: str) -> ModelVersion:
 
 @app.get("/")
 def home():
-    return {"message": "RedisPulse API is running"}
+    # Send visitors to the monitoring dashboard.
+    return RedirectResponse(url="/dashboard/")
 
 
 @app.get("/health")
@@ -262,3 +266,14 @@ def compare_versions(version_a: str, version_b: str, window: int = 5):
         return store.compare_versions(version_a, version_b, window)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+
+
+# --- dashboard -----------------------------------------------------------
+
+# Serve the static monitoring dashboard. It is same-origin with the API, so
+# the page can call the endpoints above without any CORS configuration.
+app.mount(
+    "/dashboard",
+    StaticFiles(directory=Path(__file__).parent / "static", html=True),
+    name="dashboard",
+)

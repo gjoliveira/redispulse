@@ -25,6 +25,14 @@ def test_health(client):
     assert client.get("/health").json() == {"api": "ok", "redis": "connected"}
 
 
+def test_dashboard_is_served(client):
+    page = client.get("/dashboard/")
+    assert page.status_code == 200
+    assert "RedisPulse" in page.text
+    # "/" redirects to the dashboard.
+    assert client.get("/", follow_redirects=False).status_code == 307
+
+
 def test_model_and_version_management(client, uid):
     model = {"model_id": f"{uid}-m", "name": "M", "description": "d",
              "created_at_ms": 0}
