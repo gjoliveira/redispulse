@@ -3,7 +3,7 @@
 import pytest
 
 from app import redis_events
-from app.schemas import Model
+from app.schemas import ModelCreate
 
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
@@ -63,19 +63,28 @@ def test_duplicate_request_is_rejected_without_side_effects(
     assert store.get_event(first.request_id) == first
 
 
-@pytest.mark.parametrize("problem", ["missing-version", "foreign-version",
-                                     "archived-version"])
+@pytest.mark.parametrize(
+    "problem",
+    ["missing-version", "foreign-version", "archived-version"],
+)
 def test_invalid_event_is_rejected_without_partial_state(
     r, registry, store, uid, model, add_version, make_event, problem
 ):
     if problem == "missing-version":
         event = make_event(version_id=f"{uid}-ghost")
+
     elif problem == "foreign-version":
-        other = Model(model_id=f"{uid}-other", name="o", description="",
-                      created_at_ms=0)
-        registry.create_model(other)
+        other = ModelCreate(
+            model_id=f"{uid}-other",
+            name="o",
+            description="",
+        )
+
+        assert registry.create_model(other)
+
         foreign = add_version(other.model_id, "foreign")
         event = make_event(version_id=foreign.version_id)
+
     else:
         v = add_version(model.model_id, "old")
         registry.archive_version(v.version_id)
@@ -87,7 +96,9 @@ def test_invalid_event_is_rejected_without_partial_state(
     assert not r.exists(f"event:{event.request_id}")
     assert not r.exists(f"request-used:{event.request_id}")
     assert not r.exists(f"events:{event.version_id}")
-    assert not list(r.scan_iter(match=f"metrics:{event.version_id}:*"))
+    assert not list(
+        r.scan_iter(match=f"metrics:{event.version_id}:*")
+    )
 
 
 @pytest.mark.parametrize("offset_ms", [-DAY_MS - 1, 2 * MINUTE_MS],
