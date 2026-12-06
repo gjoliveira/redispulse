@@ -17,7 +17,8 @@ from collections import Counter
 import redis
 
 from app.redis_events import RedisEventStore
-from simulator.generator import TRACE_FILES, generate_events
+from simulator.common import TRACE_FILES
+from simulator.batch_mode_generator import generate_batch_events
 
 
 def ingest(store: RedisEventStore, events) -> Counter:
@@ -56,7 +57,7 @@ def main():
     print(f"Run ID: {args.run_id}")
 
     for workload in workloads:
-        events = generate_events(workload, limit=args.limit,
+        events = generate_batch_events(workload, limit=args.limit,
                                  run_id=args.run_id)
         stats = ingest(store, events)
         summary = ", ".join(f"{n} {k}" for k, n in stats.items())

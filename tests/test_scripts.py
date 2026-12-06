@@ -8,7 +8,7 @@ import pytest
 from app import redis_registry
 from scripts.ingest_events import ingest
 from scripts.init_db import initialize
-from simulator.generator import ERRORS
+from simulator.common import ERRORS
 
 @pytest.mark.usefixtures("search_index")
 def test_initialize_is_idempotent(

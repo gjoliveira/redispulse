@@ -1,13 +1,14 @@
 
 import unittest
 
-from simulator.generator import ERRORS, generate_events
+from simulator.common import ERRORS
+from simulator.batch_mode_generator import generate_batch_events
 
 
 class TestGenerator(unittest.TestCase):
 
     def test_conversation_events(self):
-        events = generate_events("conversation", limit=10)
+        events = generate_batch_events("conversation", limit=10)
 
         self.assertEqual(len(events), 10)
 
@@ -19,7 +20,7 @@ class TestGenerator(unittest.TestCase):
             self.assertGreaterEqual(event.output_tokens, 0)
 
     def test_code_events(self):
-        events = generate_events("code", limit=10)
+        events = generate_batch_events("code", limit=10)
 
         self.assertEqual(len(events), 10)
 
@@ -28,14 +29,14 @@ class TestGenerator(unittest.TestCase):
             self.assertIn(event.version_id, ["code-v1", "code-v2"])
 
     def test_unique_request_ids(self):
-        events = generate_events("conversation", limit=100)
+        events = generate_batch_events("conversation", limit=100)
 
         ids = [event.request_id for event in events]
 
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_error_fields(self):
-        events = generate_events("conversation", limit=100)
+        events = generate_batch_events("conversation", limit=100)
 
         for event in events:
             if event.status == "error":
@@ -45,8 +46,8 @@ class TestGenerator(unittest.TestCase):
                 self.assertIsNone(event.error_message)
 
     def test_error_messages_are_deterministic_and_varied(self):
-        first = generate_events("conversation", limit=200)
-        second = generate_events("conversation", limit=200)
+        first = generate_batch_events("conversation", limit=200)
+        second = generate_batch_events("conversation", limit=200)
 
         messages = [e.error_message for e in first if e.status == "error"]
 
@@ -57,8 +58,8 @@ class TestGenerator(unittest.TestCase):
         self.assertGreater(len(set(messages)), 1)
 
     def test_run_id_makes_request_ids_unique_across_runs(self):
-        run_a = generate_events("code", limit=10, run_id="runa")
-        run_b = generate_events("code", limit=10, run_id="runb")
+        run_a = generate_batch_events("code", limit=10, run_id="runa")
+        run_b = generate_batch_events("code", limit=10, run_id="runb")
 
         self.assertEqual(run_a[0].request_id, "runa-code-00001")
         self.assertFalse(
