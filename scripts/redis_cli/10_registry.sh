@@ -20,8 +20,16 @@ note "List all model IDs (Set), then read one."
 run SMEMBERS models
 
 note "Create a new model: one Hash plus membership in the models Set."
-run HSET model:cli-scratch model_id cli-scratch name "Scratch model" \
-    description "Created by the Q1 demo" created_at_ms 1700000000000 status active
+
+MODEL_CREATED_AT_MS=$(now_ms)
+
+run HSET model:cli-scratch \
+    model_id cli-scratch \
+    name "Scratch model" \
+    description "Created by the Q1 demo" \
+    created_at_ms "$MODEL_CREATED_AT_MS" \
+    status active
+
 run SADD models cli-scratch
 run HGETALL model:cli-scratch
 
@@ -32,8 +40,20 @@ run SMEMBERS "versions:$MODEL"
 run HGETALL "version:$V1"
 
 note "Create a version under the scratch model."
-run HSET version:cli-scratch-v1 version_id cli-scratch-v1 model_id cli-scratch \
-    version_label v1.0 created_at_ms 1700000000000 status active
+
+VERSION_CREATED_AT_MS=$(now_ms)
+
+if [ "$VERSION_CREATED_AT_MS" -lt "$MODEL_CREATED_AT_MS" ]; then
+    echo "Version cannot be created before its model" >&2
+    exit 1
+fi
+
+run HSET version:cli-scratch-v1 \
+    version_id cli-scratch-v1 \
+    model_id cli-scratch \
+    version_label v1.0 \
+    created_at_ms "$VERSION_CREATED_AT_MS" \
+    status active
 run SADD versions:cli-scratch cli-scratch-v1
 
 section "Q3 — Update, archive, or delete model/version metadata"
