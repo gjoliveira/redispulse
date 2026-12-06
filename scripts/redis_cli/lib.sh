@@ -22,9 +22,23 @@ MODEL="cli-demo"
 V1="cli-v1"
 V2="cli-v2"
 
-# Current time in milliseconds. Event timestamps are derived from this so the
-# data always falls inside the 24-hour ingestion window, whatever the hour.
-now_ms() { echo $(( $(date +%s) * 1000 )); }
+# Current Redis server time in milliseconds.
+now_ms() {
+    local redis_time seconds microseconds
+
+    redis_time=$($REDIS_CLI --raw TIME) || return 1
+
+    seconds=$(printf '%s\n' "$redis_time" | sed -n '1p')
+    microseconds=$(printf '%s\n' "$redis_time" | sed -n '2p')
+
+    if [[ ! "$seconds" =~ ^[0-9]+$ ||
+          ! "$microseconds" =~ ^[0-9]+$ ]]; then
+        echo "Failed to retrieve Redis server time" >&2
+        return 1
+    fi
+
+    echo $(( 10#$seconds * 1000 + 10#$microseconds / 1000 ))
+}
 
 # Floor a millisecond timestamp to the start of its minute (metric bucketing).
 minute_of() { echo $(( $1 / 60000 * 60000 )); }

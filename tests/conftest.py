@@ -18,7 +18,7 @@ import redis
 from app import redis_events
 from app.redis_events import RedisEventStore
 from app.redis_registry import RedisRegistry
-from app.schemas import InferenceEvent, Model, ModelVersion
+from app.schemas import InferenceEvent, ModelCreate, ModelVersionCreate
 
 TEST_REDIS_URL = "redis://localhost:6380/0"
 MINUTE_MS = 60_000
@@ -89,21 +89,37 @@ def now(monkeypatch):
 
 @pytest.fixture
 def model(registry, uid):
-    m = Model(model_id=f"{uid}-model", name="Test model",
-              description="test", created_at_ms=0)
+    m = ModelCreate(
+        model_id=f"{uid}-model",
+        name="Test model",
+        description="test",
+    )
+
     assert registry.create_model(m)
-    return m
+
+    stored_model = registry.get_model(m.model_id)
+    assert stored_model is not None
+
+    return stored_model
 
 
 @pytest.fixture
 def add_version(registry, uid):
     def _add(model_id, suffix="v1"):
-        v = ModelVersion(version_id=f"{uid}-{suffix}", model_id=model_id,
-                         version_label=suffix, created_at_ms=0)
-        assert registry.create_version(v)
-        return v
-    return _add
+        v = ModelVersionCreate(
+            version_id=f"{uid}-{suffix}",
+            model_id=model_id,
+            version_label=suffix,
+        )
 
+        assert registry.create_version(v)
+
+        stored_version = registry.get_version(v.version_id)
+        assert stored_version is not None
+
+        return stored_version
+
+    return _add
 
 @pytest.fixture
 def version(model, add_version):

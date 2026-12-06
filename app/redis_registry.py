@@ -1,6 +1,24 @@
+"""
+Manages the registry of the models / versions in Redis.
+The registry is responsible for creating, updating, and deleting models and versions, as well as listing them.
 
+Data structures used in Redis:
+
+- ``models``: A set containing all model IDs.
+- ``model:<model_id>``: A hash containing the details of a model.
+- ``version:<version_id>``: A hash containing the details of a version.
+- ``versions:<model_id>``: A set containing all version IDs for a given model.
+
+"""
 import redis
-from app.schemas import Model, ModelVersion
+from app.schemas import (
+    ModelCreate,
+    Model,
+    ModelVersionCreate,
+    ModelVersion,
+)
+
+from app.utils.time import now_ms
 
 # Set of all model IDs, maintained with the model Hashes (like
 # versions:<model_id> for versions), so models can be listed without
@@ -13,6 +31,16 @@ class RedisRegistry:
         self.client = client
 
     def list_models(self) -> list[Model]:
+        """
+        List all models in the registry (set), sorted by model_id.
+        Each model is a hash with fields corresponding to the Model schema.
+
+        - Hash key: model:<model_id>
+        - Fields: model_id, name, description, status, created_at_ms
+
+        - Set key: models
+        - Members: model_id
+        """
         model_ids = self.client.smembers(MODELS_KEY)
 
         with self.client.pipeline() as pipe:
@@ -24,6 +52,10 @@ class RedisRegistry:
         return sorted(models, key=lambda m: m.model_id)
 
     def get_version(self, version_id: str) -> ModelVersion | None:
+        """
+        Retrieve a model version by its ID. Returns None if the version does not exist.
+            - Hash key: version:<version_id> -> hgetall returns a dict with fields corresponding to the ModelVersion schema
+        """
         data = self.client.hgetall(f"version:{version_id}")
 
         if not data:
@@ -32,6 +64,10 @@ class RedisRegistry:
         return ModelVersion.model_validate(data)
 
     def get_model(self, model_id: str) -> Model | None:
+        """
+        Retrieve a model by its ID. Returns None if the model does not exist.
+            - Hash key: model:<model_id> -> hgetall returns a dict with fields corresponding to the Model schema
+        """
         key = f"model:{model_id}"
 
         data = self.client.hgetall(key)
@@ -40,8 +76,12 @@ class RedisRegistry:
             return None
 
         return Model.model_validate(data)
-
-    def create_model(self, model: Model) -> bool:
+    
+    def create_model(self, model: ModelCreate) -> bool:
+        """
+        Create a new model in the registry. Returns True if the model was created, False if a model with the same ID already exists.
+        Timestamps are generated at the time of creation and stored in the model Hash as `created_at_ms` (only at registration time, not in the ModelCreate schema).
+        """
         key = f"model:{model.model_id}"
 
         with self.client.pipeline() as pipe:
@@ -54,27 +94,36 @@ class RedisRegistry:
                         pipe.unwatch()
                         return False
 
+                    # Generate the registration timestamp.
+                    record = Model(
+                        **model.model_dump(exclude={"created_at_ms"}),
+                        created_at_ms=now_ms(),
+                    )
+
                     pipe.multi()
 
                     # Create all model fields together.
                     pipe.hset(
                         key,
-                        mapping=model.model_dump(),
+                        mapping=record.model_dump(),
                     )
+
                     pipe.sadd(MODELS_KEY, model.model_id)
 
                     pipe.execute()
+                    # Another client modified the key.
+                    # Retry the operation.
                     return True
 
                 except redis.WatchError:
-                    # Another client modified the key.
-                    # Retry the operation.
                     continue
 
-
-
-    
-    def create_version(self, version: ModelVersion) -> bool:
+    def create_version(self, version: ModelVersionCreate) -> bool:
+        """
+        Create a new model version in the registry. Returns True if the version was created, False if a version with the same ID already exists.
+        Timestamps are generated at the time of creation and stored in the version Hash as `created_at_ms` (only at registration time, not in the ModelVersionCreate schema).
+        
+        """
         model_key = f"model:{version.model_id}"
         version_key = f"version:{version.version_id}"
         versions_key = f"versions:{version.model_id}"
@@ -82,37 +131,71 @@ class RedisRegistry:
         with self.client.pipeline() as pipe:
             while True:
                 try:
-                    # Monitor all keys relevant to this operation.
-                    pipe.watch(model_key, version_key, versions_key)
+                    pipe.watch(
+                        model_key,
+                        version_key,
+                        versions_key,
+                    )
 
-                    # Verify the parent model still exists.
-                    if not pipe.exists(model_key):
+                    # Retrieve the parent model.
+                    model_data = pipe.hgetall(model_key)
+
+                    if not model_data:
                         pipe.unwatch()
-                        raise ValueError("Parent model does not exist")
+                        raise ValueError(
+                            "Parent model does not exist"
+                        )
 
                     # Prevent duplicate version IDs.
                     if pipe.exists(version_key):
                         pipe.unwatch()
                         return False
 
+                    parent = Model.model_validate(model_data)
+
+                    created_at_ms = now_ms()
+
+                    # Ensure temporal consistency.
+                    if created_at_ms < parent.created_at_ms:
+                        pipe.unwatch()
+                        raise ValueError(
+                            "Version cannot be created before its model"
+                        )
+
+                    record = ModelVersion(
+                        **version.model_dump(
+                            exclude={"created_at_ms"}
+                        ),
+                        created_at_ms=created_at_ms,
+                    )
+
                     pipe.multi()
 
                     pipe.hset(
                         version_key,
-                        mapping=version.model_dump(),
+                        mapping=record.model_dump(),
                     )
 
-                    pipe.sadd(versions_key, version.version_id)
+                    pipe.sadd(
+                        versions_key,
+                        version.version_id,
+                    )
 
                     pipe.execute()
                     return True
 
                 except redis.WatchError:
-                    # Retry if another transaction changed a watched key.
                     continue
-              
 
     def list_versions(self, model_id: str) -> list[ModelVersion]:
+        """
+        List all versions of a model. Returns an empty list if the model does not exist or has no versions.
+        Each version is a hash with fields corresponding to the ModelVersion schema.
+        - Hash key: version:<version_id>
+        - Fields: version_id, model_id, version_label, status, created_at_ms
+        - Set key: versions:<model_id>
+        - Members: version_id
+        """
         if self.get_model(model_id) is None:
             raise ValueError("Model does not exist")
 
@@ -133,7 +216,6 @@ class RedisRegistry:
                 key=lambda v: (-v.created_at_ms, v.version_id)
             )
 
-    
     def _update_hash(self, key: str, updates: dict, schema):
         """Atomically apply ``updates`` to an existing Hash.
 
@@ -174,6 +256,9 @@ class RedisRegistry:
         name: str | None = None,
         description: str | None = None,
     ) -> Model | None:
+        """
+        Update the name and/or description of a model. Returns the updated model, or None if the model does not exist.
+        """
         updates = {}
 
         if name is not None:
@@ -185,6 +270,9 @@ class RedisRegistry:
         return self._update_hash(f"model:{model_id}", updates, Model)
 
     def archive_model(self, model_id: str) -> Model | None:
+        """
+        Archive a model. Returns the updated model, or None if the model does not exist.
+        """
         return self._update_hash(
             f"model:{model_id}", {"status": "archived"}, Model
         )
@@ -194,6 +282,9 @@ class RedisRegistry:
         version_id: str,
         version_label: str,
     ) -> ModelVersion | None:
+        """
+        Update the version label of a model version. Returns the updated version, or None if the version does not exist.
+        """
         return self._update_hash(
             f"version:{version_id}",
             {"version_label": version_label},
@@ -204,11 +295,17 @@ class RedisRegistry:
         self,
         version_id: str,
     ) -> ModelVersion | None:
+        """
+        Archive a model version. Returns the updated version, or None if the version does not exist.
+        """
         return self._update_hash(
             f"version:{version_id}", {"status": "archived"}, ModelVersion
         )
 
     def delete_version(self, version_id: str) -> bool:
+        """
+        Delete a model version. Returns True if the version was deleted, or False if the version does not exist.
+        """
         version_key = f"version:{version_id}"
         used_key = f"version-used:{version_id}"
         stream_key = f"events:{version_id}"
@@ -242,9 +339,11 @@ class RedisRegistry:
 
                 except redis.WatchError:
                     continue
-
     
     def delete_model(self, model_id: str) -> bool:
+        """
+        Delete a model. Returns True if the model was deleted, or False if the model does not exist.
+        """
         model_key = f"model:{model_id}"
         versions_key = f"versions:{model_id}"
         used_key = f"model-used:{model_id}"

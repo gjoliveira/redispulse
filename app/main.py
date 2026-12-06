@@ -15,8 +15,10 @@ from app.redis_registry import RedisRegistry
 from app.schemas import (
     InferenceEvent,
     Model,
+    ModelCreate,
     ModelUpdate,
     ModelVersion,
+    ModelVersionCreate,
     VersionUpdate,
 )
 
@@ -79,10 +81,10 @@ def list_models() -> list[Model]:
 
 
 @app.post("/models", status_code=201)
-def create_model(model: Model) -> Model:
+def create_model(model: ModelCreate) -> Model:
     if not registry.create_model(model):
         raise HTTPException(409, "Model already exists")
-    return model
+    return registry.get_model(model.model_id) # return the model registered in Redis (including created_at_ms)
 
 
 @app.get("/models/{model_id}")
@@ -131,14 +133,20 @@ def list_versions(model_id: str) -> list[ModelVersion]:
 
 
 @app.post("/versions", status_code=201)
-def create_version(version: ModelVersion) -> ModelVersion:
+def create_version(version: ModelVersionCreate) -> ModelVersion:
     try:
         created = registry.create_version(version)
-    except ValueError:  # parent model does not exist
-        raise not_found("Model")
+
+    except ValueError as exc:
+        if str(exc) == "Parent model does not exist":
+            raise not_found("Model") from exc
+
+        raise HTTPException(409, str(exc)) from exc
+
     if not created:
         raise HTTPException(409, "Version already exists")
-    return version
+
+    return require_version(version.version_id)
 
 
 @app.get("/versions/{version_id}")

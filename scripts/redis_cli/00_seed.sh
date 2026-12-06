@@ -52,23 +52,29 @@ fi
 
 # --- 3. Model and versions --------------------------------------------------
 
+# Reference time for the synthetic demonstration dataset.
+NOW=$(now_ms)
+
+# Simulate registration before the earliest inference event.
+# This is historical demo data, not a live registration.
+CREATED_AT_MS=$(( NOW - 180 * 1000 ))
+
 $REDIS_CLI HSET "model:$MODEL" \
     model_id "$MODEL" name "CLI demo model" \
     description "Fixed dataset for the native query scripts" \
-    created_at_ms 1700000000000 status active >/dev/null
+    created_at_ms "$CREATED_AT_MS" status active >/dev/null
+
 $REDIS_CLI SADD models "$MODEL" >/dev/null
 
 for v in "$V1" "$V2"; do
     $REDIS_CLI HSET "version:$v" \
         version_id "$v" model_id "$MODEL" version_label "$v" \
-        created_at_ms 1700000000000 status active >/dev/null
+        created_at_ms "$CREATED_AT_MS" status active >/dev/null
+
     $REDIS_CLI SADD "versions:$MODEL" "$v" >/dev/null
 done
 
 # --- 4. Events --------------------------------------------------------------
-
-NOW=$(now_ms)
-seq=0  # distinct seconds-ago offset per event, keeps timestamps ordered
 
 # add_event <version> <id> <seconds_ago> <latency> <status> [err_type] [err_msg]
 add_event() {
