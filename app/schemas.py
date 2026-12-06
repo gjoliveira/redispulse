@@ -1,23 +1,51 @@
+"""
+Schemas for the models and model versions stored in the system.
+These schemas are used for validation and serialization/deserialization of data (Pydantic models).
+
+Classes: 
+    - ModelCreate: Represents the required data to create a new model.
+    - Model: Inherits from ModelCreate and adds the created_at_ms field.
+    
+    - ModelVersionCreate: Represents the required data to create a new model version.
+    - ModelVersion: Inherits from ModelVersionCreate and adds the created_at_ms field.
+
+    - ModelUpdate: Represents the data to update an existing model.
+    - VersionUpdate: Represents the data to update an existing model version.
+    - InferenceEvent: Represents an inference event with validation for success and error states.
+
+"""
 
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 
-class Model(BaseModel):
+
+# ModelCreate represents the required/necessary data to create a new model
+class ModelCreate(BaseModel):
     model_id: str
     name: str
     description: str
-    created_at_ms: int
     status: Literal["active", "archived"] = "active"
 
+# Model inherits from ModelCreate all fields required to create a model 
+# + the created_at_ms field which is set by the system when the model is created
+# Model represents a model stored in the system
+class Model(ModelCreate):
+    created_at_ms: int = Field(ge=0)
 
-class ModelVersion(BaseModel):
+
+# ModelVersionCreate represents the required/necessary data to create a new model version
+class ModelVersionCreate(BaseModel):
     version_id: str
     model_id: str
     version_label: str
-    created_at_ms: int
     status: Literal["active", "archived"] = "active"
 
+# ModelVersion inherits from ModelVersionCreate all fields required to create a model version
+# + the created_at_ms field which is set by the system when the model version is created
+# ModelVersion represents a model version stored in the system
+class ModelVersion(ModelVersionCreate):
+    created_at_ms: int = Field(ge=0)
 
 class ModelUpdate(BaseModel):
     name: str | None = None

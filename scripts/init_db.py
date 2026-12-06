@@ -1,4 +1,5 @@
 """Initialize RedisPulse: register models/versions and create the search index.
+(Database seeding script for development and testing - populates Redis with a known set of models and versions (config/models.json))
 
 Idempotent: existing models and versions are left untouched, and the
 index is only created if it does not exist. Never deletes data.
@@ -13,7 +14,7 @@ import redis
 
 from app.redis_events import RedisEventStore
 from app.redis_registry import MODELS_KEY, RedisRegistry
-from app.schemas import Model, ModelVersion
+from app.schemas import ModelCreate, ModelVersionCreate
 
 CONFIG_PATH = "config/models.json"
 
@@ -25,9 +26,9 @@ def initialize(client: redis.Redis, config_path: str = CONFIG_PATH) -> dict:
     registry = RedisRegistry(client)
 
     # create_* return False when the ID already exists.
-    models = [registry.create_model(Model(**m)) for m in config["models"]]
+    models = [registry.create_model(ModelCreate(**m)) for m in config["models"]]
     versions = [
-        registry.create_version(ModelVersion(**v)) for v in config["versions"]
+        registry.create_version(ModelVersionCreate(**v)) for v in config["versions"]
     ]
 
     # Configured models that already existed may predate the models Set;
