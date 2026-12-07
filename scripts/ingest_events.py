@@ -171,18 +171,11 @@ def run_live_mode(
         7. Report ingestion statistics.
     """
 
-    events = []
-
-    for workload in workloads:
-        workload_events = generate_live_events(
-            workload=workload,
-            limit=limit,
-            run_id=run_id,
-        )
-
-        events.extend(workload_events)
-
-    events.sort(key=lambda event: event.offset_ms)
+    events = generate_live_events(
+        workloads=workloads,
+        limit=limit,
+        run_id=run_id,
+    )
 
     if not events:
         print("No events available for replay.")

@@ -1,11 +1,11 @@
 
 import re
-from datetime import datetime, timezone
 
 import redis
 from redis.commands.search.query import Query
 
 from app.schemas import InferenceEvent
+from app.utils.time import now_ms
 
 MINUTE_MS = 60_000
 
@@ -24,13 +24,9 @@ METRICS_RETENTION_S = 7 * 86_400
 #   metrics bucket that Redis has already expired.
 # * A small future tolerance absorbs producer/consumer clock skew while
 #   preventing far-future buckets that no monitoring window would read.
-MAX_EVENT_AGE_MS = RAW_RETENTION_MS
-MAX_CLOCK_SKEW_MS = 60_000
+MAX_EVENT_AGE_MS = RAW_RETENTION_MS # 24 hours
+MAX_CLOCK_SKEW_MS = 60_000 # 1 minute
 
-
-def _now_ms() -> int:
-    """Application (UTC wall-clock) time in milliseconds."""
-    return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
 # Latency percentiles exposed by Q9/Q10, as (output field, quantile) pairs.
@@ -86,19 +82,19 @@ class RedisEventStore:
 
         # Validate the event time before touching Redis (see the
         # MAX_EVENT_AGE_MS / MAX_CLOCK_SKEW_MS policy above).
-        now_ms = _now_ms()
+        current_time_ms = now_ms()
 
         if not (
-            now_ms - MAX_EVENT_AGE_MS
+            current_time_ms - MAX_EVENT_AGE_MS
             <= event.timestamp_ms
-            <= now_ms + MAX_CLOCK_SKEW_MS
+            <= current_time_ms + MAX_CLOCK_SKEW_MS
         ):
             raise ValueError(
                 "Event timestamp outside the accepted ingestion window"
             )
 
         # Group metrics by the event's own minute (UTC), per the design.
-        minute_ms = (event.timestamp_ms // MINUTE_MS) * MINUTE_MS
+        minute_ms = (event.timestamp_ms // MINUTE_MS) * MINUTE_MS # round down to the minute (18:24:05.123 -> 18:24:00.000)
         metrics_key = f"metrics:{event.version_id}:{minute_ms}"
 
         with self.client.pipeline() as pipe:
@@ -201,10 +197,10 @@ class RedisEventStore:
             raise ValueError("Limit must be between 1 and 100")
 
         seconds, microseconds = self.client.time()
-        now_ms = seconds * 1000 + microseconds // 1000
-        cutoff_ms = now_ms - 86_400_000
-        
-        
+        current_time_ms = seconds * 1000 + microseconds // 1000
+        cutoff_ms = current_time_ms - 86_400_000
+
+
         entries = self.client.xrevrange(
             f"events:{version_id}",
             min=f"({cutoff_ms}-0",
@@ -452,7 +448,7 @@ class RedisEventStore:
             raise ValueError("Invalid monitoring window")
 
         if end_ms is None:
-            end_ms = _now_ms()
+            end_ms = now_ms()
 
         current_minute = (end_ms // 60_000) * 60_000
 
@@ -500,7 +496,7 @@ class RedisEventStore:
         window_minutes: int = 5,
     ) -> dict:
         # One shared time boundary for both versions.
-        end_ms = _now_ms()
+        end_ms = now_ms()
 
         return {
             "version_a": {

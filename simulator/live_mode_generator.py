@@ -17,7 +17,7 @@ class ReplayEvent:
 
 
 def generate_live_events(
-    workload: str,
+    workloads: list[str],
     limit: int = 10,
     seed: int = 42,
     run_id: str | None = None,
@@ -45,38 +45,51 @@ def generate_live_events(
     
     """
 
-    requests, model_id, versions = load_workload(
-        workload=workload,
-        limit=limit,
-    )
+    loaded_workloads = {}
 
-    if not requests:
-        return []
-
-    events = []
-
-    # Temporal reference: first request in the original trace
-    first_timestamp = requests[0].timestamp
-
-    for request, event_data in simulate_requests(
-        requests=requests,
-        model_id=model_id,
-        versions=versions,
-        workload=workload,
-        seed=seed,
-        run_id=run_id,
-    ):
-
-        # Elapsed time since the first request, in milliseconds
-        offset_ms = (
-            request.timestamp - first_timestamp
-        ).total_seconds() * 1000
-
-        event = ReplayEvent(
-            offset_ms=offset_ms,
-            event_data=event_data,
+    for workload in workloads:
+        requests, model_id, versions = load_workload(
+            workload=workload,
+            limit=limit,
         )
 
-        events.append(event)
+        if requests:
+            loaded_workloads[workload] = (
+                requests,
+                model_id,
+                versions,
+            )
+
+    if not loaded_workloads:
+        return []
+
+    global_reference = min(
+        requests[0].timestamp
+        for requests, _, _ in loaded_workloads.values()
+    )
+    events = []
+
+    for workload, (requests, model_id, versions) in loaded_workloads.items():
+
+        for request, event_data in simulate_requests(
+            requests=requests,
+            model_id=model_id,
+            versions=versions,
+            workload=workload,
+            seed=seed,
+            run_id=run_id,
+        ):
+            offset_ms = (
+                request.timestamp - global_reference
+            ).total_seconds() * 1000
+
+            event = ReplayEvent(
+                offset_ms=offset_ms,
+                event_data=event_data,
+            )
+
+            events.append(event)
+
+    events.sort(key=lambda event: event.offset_ms)
 
     return events
