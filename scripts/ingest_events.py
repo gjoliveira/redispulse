@@ -16,6 +16,7 @@ Defaults:
 """
 
 import argparse
+import math
 import os
 import time
 import uuid
@@ -69,14 +70,14 @@ def ingest(
     return stats
 
 
-def replay_events(events: list[ReplayEvent]):
+def replay_events(events: list[ReplayEvent], speed: float = 1.0):
     """Generate inference events using a common temporal reference."""
 
     start_epoch_ms = time.time_ns() / 1_000_000
     start_monotonic = time.monotonic()
 
     for replay_event in events:
-        target = start_monotonic + replay_event.offset_ms / 1000
+        target = start_monotonic + replay_event.offset_ms / (1000 * speed)
 
         wait_until(target)
 
@@ -94,6 +95,7 @@ def replay_events(events: list[ReplayEvent]):
 def produce_events(
     events: list[ReplayEvent],
     event_queue: Queue,
+    speed: float = 1.0,
 ) -> None:
     """Replay events independently of Redis ingestion.
 
@@ -105,7 +107,7 @@ def produce_events(
     """
 
     try:
-        for event in replay_events(events):
+        for event in replay_events(events, speed=speed):
             event_queue.put(event)
 
     finally:
@@ -158,6 +160,7 @@ def run_live_mode(
     workloads: list[str],
     limit: int,
     run_id: str,
+    speed: float = 1.0,
 ) -> None:
     """Replay workloads independently of Redis ingestion.
 
@@ -171,6 +174,9 @@ def run_live_mode(
         7. Report ingestion statistics.
     """
 
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speed must be positive and finite")
+
     events = generate_live_events(
         workloads=workloads,
         limit=limit,
@@ -181,10 +187,11 @@ def run_live_mode(
         print("No events available for replay.")
         return
 
-    duration_s = events[-1].offset_ms / 1000
+    duration_s = events[-1].offset_ms / (1000 * speed)
 
     print(f"Events to replay: {len(events)}")
     print(f"Expected duration: {duration_s:.2f} seconds")
+    print(f"Replay speed: {speed}x")
     print("Starting live replay...", flush=True)
 
     event_queue = Queue()
@@ -194,6 +201,7 @@ def run_live_mode(
         kwargs={
             "events": events,
             "event_queue": event_queue,
+            "speed": speed,
         },
         name="live-replay-producer",
         daemon=True,
@@ -251,7 +259,20 @@ def main():
         help="request-ID prefix (default: random)",
     )
 
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="Live replay speed multiplier (default: 1.0)",
+)
+
     args = parser.parse_args()
+
+    if not math.isfinite(args.speed) or args.speed <= 0:
+        parser.error("--speed must be positive and finite")
+
+    if args.mode == "batch" and args.speed != 1.0:
+        parser.error("--speed is only supported in live mode")
 
     client = redis.Redis.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379"),
@@ -284,6 +305,7 @@ def main():
             workloads=workloads,
             limit=args.limit,
             run_id=args.run_id,
+            speed=args.speed,
         )
 
 
