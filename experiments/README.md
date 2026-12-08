@@ -1,6 +1,6 @@
 # Experiments
 
-Small, reproducible benchmarks that turn two of the project's design
+Small, reproducible benchmarks that turn the project's design
 **claims** into **measurements**. Each targets a trade-off analysed in
 `docs/m2/a4-redis-design.md`:
 
@@ -9,6 +9,7 @@ Small, reproducible benchmarks that turn two of the project's design
 | `benchmark_streams_vs_search.py` | Reading recent events: Stream vs Search | E2 (indexing), Q6 |
 | `benchmark_metrics_aggregation.py` | Window metrics read: pre-aggregated vs on-demand | E3 (metrics), Q9, §5.6 |
 | `benchmark_ingestion.py` | Write cost of maintaining the aggregates | E3 (metrics), Q4 |
+| `benchmark_redis_metrics.py` | All metrics in Redis: `FT.AGGREGATE` vs t-digest + Redis Function | E3 (metrics), Q9, §5.6 |
 
 Written results and conclusions are in [RESULTS.md](RESULTS.md); raw numbers
 land in `results/*.json`.
@@ -30,6 +31,7 @@ land in `results/*.json`.
 python -m experiments.benchmark_streams_vs_search --sizes 1000 10000 50000
 python -m experiments.benchmark_metrics_aggregation --sizes 1000 10000 50000
 python -m experiments.benchmark_ingestion --base 10000 --reps 500
+python -m experiments.benchmark_redis_metrics --sizes 1000 10000 50000
 ```
 
 Each prints a Markdown table and writes `results/<name>.json`.

@@ -188,10 +188,11 @@ def test_get_metrics(store, version, make_event, now):
         "error_rate": 0.25,
         "average_latency_ms": 500.0,
         "throughput_rps": 4 / 300,
-        # Exact R-7 percentiles of [100, 200, 300, 1400].
-        "p50_latency_ms": pytest.approx(250.0),
-        "p95_latency_ms": pytest.approx(1235.0),
-        "p99_latency_ms": pytest.approx(1367.0),
+        # t-digest percentiles of [100, 200, 300, 1400]: with this few
+        # samples the digest returns sample values (no interpolation).
+        "p50_latency_ms": pytest.approx(300.0),
+        "p95_latency_ms": pytest.approx(1400.0),
+        "p99_latency_ms": pytest.approx(1400.0),
     }
     with pytest.raises(ValueError):
         store.get_metrics(version.version_id, 10)
@@ -210,9 +211,9 @@ def test_metrics_percentiles_respect_window(store, version, make_event, now):
     m = store.get_metrics(version.version_id, 5, end_ms=now)
 
     assert m["request_count"] == 3  # the outlier is outside the window
-    # Exact R-7 percentiles of the in-window [100, 200, 300].
+    # t-digest percentiles of the in-window [100, 200, 300].
     assert m["p50_latency_ms"] == pytest.approx(200.0)
-    assert m["p95_latency_ms"] == pytest.approx(290.0)
+    assert m["p95_latency_ms"] == pytest.approx(300.0)
     # The out-of-window outlier must not leak into the percentiles.
     assert m["p99_latency_ms"] < 9999.0
 

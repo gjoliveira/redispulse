@@ -1,6 +1,6 @@
 # Benchmark results
 
-Measurements for the two design trade-offs described in
+Measurements for the design trade-offs described in
 [README.md](README.md). See there for how to reproduce them.
 
 **These are illustrative single-machine numbers, not absolute performance
@@ -124,6 +124,80 @@ not in maintaining the aggregates.
 
 ---
 
+## Experiment 4 — Computing *all* window metrics inside Redis (Q9, §5.6)
+
+Experiments 2 and 3 settle the additive metrics, but in the application the
+last step still ran in Python: summing the minute buckets, the ratios, and
+(the costly part) exact percentiles from `FT.SEARCH` + sort. Here we compare
+two ways to have **Redis compute the full metric set** — request and error
+counts, error rate, average latency, throughput, p50/p95/p99 — against that
+baseline. Option letters follow `a4-redis-design.md` §5.6.
+
+- **B — on demand:** one `FT.AGGREGATE` over the window's raw events
+  (`COUNT`, `SUM` of an `is_error` flag, `AVG`, three `QUANTILE` reducers,
+  `APPLY` for the rates). Nothing extra is maintained on write.
+- **C — pre-aggregated:** the per-minute counter Hashes plus a per-minute
+  **t-digest** of latencies, combined by a **Redis Function** that sums the
+  buckets and merges the digests (`TDIGEST.MERGE` + `TDIGEST.QUANTILE`).
+- **A — baseline:** the previous application path (bucket sums in Python,
+  exact percentiles from `FT.SEARCH` sorted in Python).
+
+60-minute window; latencies follow the simulator's shape (right-skewed
+generations, ~3% fast rejections, tail clipped at the 5 s timeout).
+
+**Reads — full metric set (median µs)**
+
+| Events in window | B: `FT.AGGREGATE` | C: t-digest + Function | A: baseline |
+|---|---|---|---|
+| 1 000 | 1 613 | 729 | 13 659 |
+| 10 000 | 11 479 | 905 | 124 097 |
+| 50 000 | 56 172 | 886 | 639 398 |
+
+**Writes — per event, 10 000 events pre-loaded (median µs)**
+
+| Write path | Median | p95 |
+|---|---|---|
+| event only (all B needs) | 450 | 541 |
+| + counters (A) | 495 | 601 |
+| + counters + t-digest (C) | 494 | 551 |
+
+**Accuracy — relative error vs the exact value (%)**
+
+| Events | B p50 | B p95 | B p99 | C p50 | C p95 | C p99 |
+|---|---|---|---|---|---|---|
+| 1 000 | 0.46 | 4.12 | **52.4** | 0.16 | 0.22 | 0.61 |
+| 10 000 | 0.00 | 1.31 | 7.6 | 0.96 | 0.38 | 0.89 |
+| 50 000 | 0.14 | 2.59 | 1.9 | 0.94 | 0.21 | 0.14 |
+
+Counts, error counts and average latency are exact for both options.
+
+**Reading.**
+
+- **C is flat at ~0.9 ms** — like Experiment 2, its cost depends on the
+  number of minutes, not events. **B grows linearly** (63× slower than C at
+  50k) because it still visits every event; the baseline is ~700× slower.
+- **The t-digest costs nothing measurable on write**: C's median equals the
+  counters-only path (the `FCALL` rides in the same transaction round trip).
+- **B's percentiles are unreliable in the tail.** `REDUCE QUANTILE` is a
+  coarse internal estimate: at 1 000 events it reported p99 = 5 000 ms for a
+  true 3 285 ms (even on the integers 1–1000 it returns p99 = 981, not 990).
+  C stays within ~1% everywhere.
+- **Memory is C's price.** A t-digest takes ~10 KB whatever it holds (a
+  counter Hash: ~70 bytes). Digests are therefore kept 24 hours — the horizon
+  percentiles already had when they came from raw events — not 7 days:
+  at most 4 versions × 1 440 minutes × 10 KB ≈ 57 MB.
+- **Small samples.** With only a few values in the window the digest returns
+  sample values rather than interpolating (p50 of [100, 200, 300, 1400] is
+  300, where exact R-7 gives 250); the difference vanishes as volume grows.
+
+**Conclusion.** Option **C** is adopted: every metric is now computed by
+Redis (`get_metrics` is a single `FCALL window_metrics`), reads are flat and
+sub-millisecond, writes cost the same as before, and percentiles stay within
+~1%. This trades §5.6's original *exactness* requirement for bounded,
+volume-independent cost — the scale argument §5.6 anticipated for option C.
+
+---
+
 ## Summary
 
 | Trade-off | Winner at the project's scale | Why |
@@ -131,7 +205,7 @@ not in maintaining the aggregates.
 | Recent events (Q6) | **Stream** | Constant time, one round trip; Search grows with N |
 | Additive metrics — read (Q9) | **Pre-aggregated buckets** | Flat ~1 ms vs an on-demand scan that grows with events |
 | Additive metrics — write (Q4) | **Pre-aggregated buckets** | Maintaining them costs only ~38 µs/event |
-| Distribution metrics (percentiles) | **On-demand (option A)**, with a path to B/C | Non-additive; cheap while windows are small, measurably costly at scale |
+| Distribution metrics (percentiles) | **t-digest per minute (option C)**, merged by a Redis Function | Flat ~0.9 ms, ~1% error, no measurable write cost; B is slower and imprecise in the tail |
 
 Measuring both sides closes the metrics trade-off: pre-aggregation pays a tiny,
 constant write cost to keep reads flat and cheap. The results confirm the
