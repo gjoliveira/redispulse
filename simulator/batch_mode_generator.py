@@ -1,6 +1,8 @@
 from app.schemas import InferenceEvent
 from app.utils.time import now_ms, truncate_ms
 
+from app.redis_registry import RedisRegistry
+
 from simulator.common import (
     load_workload,
     simulate_requests,
@@ -9,6 +11,7 @@ from simulator.common import (
 
 def generate_batch_events(
     workload: str,
+    registry: RedisRegistry,
     limit: int = 10,
     seed: int = 42,
     run_id: str | None = None,
@@ -18,7 +21,7 @@ def generate_batch_events(
     Generate historical inference events without waiting
 
     How it works:
-        1. Load requests, models and versions from Azure traces (given workload and limit)
+        1. Load requests from Azure traces and associated model versions from Redis.
         2. Generate inference data without final timestamps
         3. Calculate historical timestamps - t_new = t_now - (t_last - t_request)
         4. Generate InferenceEvent instances with historical timestamps and event data (latency, request_id, model_id, version_id, error_type, error_message)
@@ -26,6 +29,7 @@ def generate_batch_events(
 
     requests, model_id, versions = load_workload(
         workload=workload,
+        registry=registry,
         limit=limit,
     )
 
