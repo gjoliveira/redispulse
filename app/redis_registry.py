@@ -189,10 +189,16 @@ class RedisRegistry:
 
     def list_versions(self, model_id: str) -> list[ModelVersion]:
         """
-        List all versions of a model. Returns an empty list if the model does not exist or has no versions.
+        List all versions of a model, ordered by registration timestamp (descending) and version ID (ascending).
+
+        Returns an empty list if the model exists but has no versions.
+        Raises ValueError if the model does not exist.
+
         Each version is a hash with fields corresponding to the ModelVersion schema.
+
         - Hash key: version:<version_id>
-        - Fields: version_id, model_id, version_label, status, created_at_ms
+        - Fields: version_id, model_id, version_label, context_window,
+        status, created_at_ms
         - Set key: versions:<model_id>
         - Members: version_id
         """
