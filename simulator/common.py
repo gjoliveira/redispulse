@@ -1,5 +1,6 @@
 import json
 import random
+from collections import Counter
 
 from simulator.trace_loader import TraceRequest, load_trace
 
@@ -12,15 +13,27 @@ TRACE_FILES = {
 }
 
 
-# Simulated failures (error_type, error_message), assigned in turn to
-# successive failed requests. This is deterministic and draws no random
-# numbers, so latencies and failure decisions do not depend on it.
-ERRORS = [
-    ("timeout", "Upstream timeout after 30 seconds"),
-    ("rate_limit", "Rate limit exceeded for this deployment"),
-    ("context_length", "Context length exceeded the token limit"),
-    ("server_error", "Internal server error during generation"),
-]
+# Failure rules. Every failure has a cause derived from the trace, checked
+# in this order (the order in which a real request meets each check):
+#   1. rate_limit     - the version already accepted MAX_REQUESTS_PER_SECOND
+#                       requests in the same trace second (gateway quota)
+#   2. context_length - the prompt exceeds the version's context_window
+#   3. timeout        - the simulated generation takes longer than TIMEOUT_MS
+TIMEOUT_MS = 5000
+MAX_REQUESTS_PER_SECOND = 10
+
+RATE_LIMIT = ("rate_limit", "Rate limit exceeded for this deployment")
+CONTEXT_LENGTH = ("context_length", "Context length exceeded the token limit")
+TIMEOUT = ("timeout", f"Upstream timeout after {TIMEOUT_MS // 1000} seconds")
+
+# All simulated failures as (error_type, error_message).
+ERRORS = [RATE_LIMIT, CONTEXT_LENGTH, TIMEOUT]
+
+# Latency (ms) of requests rejected before any generation happens.
+REJECTION_LATENCY_MS = {
+    "rate_limit": (5, 20),       # turned away at the gateway
+    "context_length": (10, 30),  # prompt checked, then rejected
+}
 
 
 def load_workload(workload: str, limit: int = 10):
@@ -62,7 +75,7 @@ def simulate_latency(
     version: dict,
     rng: random.Random,
 ) -> float:
-    """Simulate inference latency"""
+    """Simulate the latency of a complete generation"""
 
     is_new_version = version["version_label"] == "v1.1"
     latency_factor = 0.8 if is_new_version else 1.0
@@ -79,21 +92,49 @@ def simulate_latency(
     )
 
 
-def simulate_error(
+def simulate_outcome(
+    request: TraceRequest,
     version: dict,
     rng: random.Random,
-    failures: int,
-) -> tuple[str | None, str | None]:
+    accepted_per_second: Counter,
+) -> tuple[float, str | None, str | None]:
+    """
+    Simulate the outcome of one request
 
-    """Simulate an inference failure"""
+    Returns (latency_ms, error_type, error_message); the error fields are
+    None on success. accepted_per_second counts, per version and trace
+    second, the requests that passed the gateway (rejected ones do not use
+    the quota) and is updated in place.
+    """
 
-    is_new_version = version["version_label"] == "v1.1"
-    error_probability = 0.02 if is_new_version else 0.08
+    second = (
+        version["version_id"],
+        request.timestamp.replace(microsecond=0),
+    )
 
-    if rng.random() < error_probability:
-        return ERRORS[failures % len(ERRORS)]
+    # 1. Gateway quota
+    if accepted_per_second[second] >= MAX_REQUESTS_PER_SECOND:
+        return (
+            round(rng.uniform(*REJECTION_LATENCY_MS["rate_limit"]), 2),
+            *RATE_LIMIT,
+        )
 
-    return None, None
+    accepted_per_second[second] += 1
+
+    # 2. Prompt size
+    if request.input_tokens > version["context_window"]:
+        return (
+            round(rng.uniform(*REJECTION_LATENCY_MS["context_length"]), 2),
+            *CONTEXT_LENGTH,
+        )
+
+    # 3. Generation time: the client stops waiting at TIMEOUT_MS
+    latency_ms = simulate_latency(request, version, rng)
+
+    if latency_ms > TIMEOUT_MS:
+        return float(TIMEOUT_MS), *TIMEOUT
+
+    return latency_ms, None, None
 
 
 def simulate_requests(
@@ -106,30 +147,23 @@ def simulate_requests(
 ):
     """Generate simulated inference data without final timestamps"""
 
-    rng = random.Random(seed)
-    failures = 0
+    # One random stream per workload, so workloads are not correlated.
+    rng = random.Random(f"{seed}-{workload}")
+    accepted_per_second = Counter()
     prefix = f"{run_id}-" if run_id else ""
 
     for i, request in enumerate(requests):
 
         version = versions[i % 2]
 
-        latency_ms = simulate_latency(
+        latency_ms, error_type, error_message = simulate_outcome(
             request,
             version,
             rng,
-        )
-
-        error_type, error_message = simulate_error(
-            version,
-            rng,
-            failures,
+            accepted_per_second,
         )
 
         failed = error_type is not None
-
-        if failed:
-            failures += 1
 
         yield request, {
             "request_id": f"{prefix}{workload}-{i + 1:05d}",

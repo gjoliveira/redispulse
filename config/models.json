@@ -19,24 +19,28 @@
       "version_id": "conv-v1",
       "model_id": "llm-conversation",
       "version_label": "v1.0",
+      "context_window": 4096,
       "status": "active"
     },
     {
       "version_id": "conv-v2",
       "model_id": "llm-conversation",
       "version_label": "v1.1",
+      "context_window": 8192,
       "status": "active"
     },
     {
       "version_id": "code-v1",
       "model_id": "llm-code",
       "version_label": "v1.0",
+      "context_window": 8192,
       "status": "active"
     },
     {
       "version_id": "code-v2",
       "model_id": "llm-code",
       "version_label": "v1.1",
+      "context_window": 8192,
       "status": "active"
     }
   ]
