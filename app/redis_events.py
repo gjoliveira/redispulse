@@ -5,7 +5,7 @@ import redis
 from redis.commands.search.query import Query
 
 from app.schemas import InferenceEvent
-from app.utils.time import now_ms
+from app.utils.time import now_ms, truncate_ms, redis_time_ms
 
 MINUTE_MS = 60_000
 
@@ -59,17 +59,6 @@ class RedisEventStore:
     def __init__(self, client: redis.Redis):
         self.client = client
 
-    @staticmethod
-    def _server_time_ms(conn) -> int:
-        """Redis server time in milliseconds.
-
-        Auto-generated Stream IDs come from the Redis server clock, so the
-        XTRIM MINID cutoff must be computed from the same clock; using the
-        application clock would trim too much or too little under skew.
-        """
-        seconds, micros = conn.time()
-        return int(seconds) * 1000 + int(micros) // 1000
-
     def ingest_event(self, event: InferenceEvent) -> bool:
         event_key = f"event:{event.request_id}"
         request_used_key = f"request-used:{event.request_id}"
@@ -82,7 +71,7 @@ class RedisEventStore:
 
         # Validate the event time before touching Redis (see the
         # MAX_EVENT_AGE_MS / MAX_CLOCK_SKEW_MS policy above).
-        current_time_ms = now_ms()
+        current_time_ms = truncate_ms(now_ms())
 
         if not (
             current_time_ms - MAX_EVENT_AGE_MS
@@ -127,9 +116,7 @@ class RedisEventStore:
                         raise ValueError("Model or version is archived")
 
                     # Stream IDs use the server clock; so must the cutoff.
-                    cutoff_ms = (
-                        self._server_time_ms(pipe) - RAW_RETENTION_MS
-                    )
+                    cutoff_ms = redis_time_ms(pipe) - RAW_RETENTION_MS
 
                     pipe.multi()
 
@@ -196,9 +183,8 @@ class RedisEventStore:
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100")
 
-        seconds, microseconds = self.client.time()
-        current_time_ms = seconds * 1000 + microseconds // 1000
-        cutoff_ms = current_time_ms - 86_400_000
+        current_time_ms = redis_time_ms(self.client)
+        cutoff_ms = current_time_ms - RAW_RETENTION_MS
 
 
         entries = self.client.xrevrange(
@@ -448,13 +434,13 @@ class RedisEventStore:
             raise ValueError("Invalid monitoring window")
 
         if end_ms is None:
-            end_ms = now_ms()
+            end_ms = truncate_ms(now_ms())
 
-        current_minute = (end_ms // 60_000) * 60_000
+        current_minute = (end_ms // MINUTE_MS) * MINUTE_MS
 
         # Get the keys for the current and previous minutes.
         keys = [
-            f"metrics:{version_id}:{current_minute - i * 60_000}"
+            f"metrics:{version_id}:{current_minute - i * MINUTE_MS}"
             for i in range(window_minutes)
         ]
 
@@ -496,7 +482,7 @@ class RedisEventStore:
         window_minutes: int = 5,
     ) -> dict:
         # One shared time boundary for both versions.
-        end_ms = now_ms()
+        end_ms = truncate_ms(now_ms())
 
         return {
             "version_a": {
@@ -517,7 +503,7 @@ class RedisEventStore:
     def trim_version_stream(self, version_id: str) -> int:
         """Remove Stream entries older than 24 hours (Redis server time)."""
 
-        cutoff_ms = self._server_time_ms(self.client) - RAW_RETENTION_MS
+        cutoff_ms = redis_time_ms(self.client) - RAW_RETENTION_MS
 
         removed = self.client.xtrim(
             f"events:{version_id}",

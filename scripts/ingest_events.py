@@ -7,12 +7,14 @@ Usage:
         [--workload {conversation,code}]
         [--limit N]
         [--run-id RUN_ID]
+        [--speed SPEED]
 
 Defaults:
     --mode: live
     --workload: all workloads
     --limit: 1000 requests per workload
     --run-id: randomly generated
+    --speed: 1.0 (original replay speed)
 """
 
 import argparse
@@ -22,14 +24,11 @@ import time
 import uuid
 
 from collections import Counter
-from queue import Queue
-from threading import Thread
 
 import redis
 
 from app.redis_events import RedisEventStore
 from app.schemas import InferenceEvent
-from app.utils.time import now_ms
 
 from simulator.common import TRACE_FILES
 from simulator.batch_mode_generator import generate_batch_events
@@ -37,6 +36,8 @@ from simulator.live_mode_generator import (
     ReplayEvent,
     generate_live_events,
 )
+
+from app.utils.time import now_ms, truncate_ms
 
 def wait_until(target: float) -> None:
     spin_threshold = 0.005  # 5 ms
@@ -73,7 +74,7 @@ def ingest(
 def replay_events(events: list[ReplayEvent], speed: float = 1.0):
     """Generate inference events using a common temporal reference."""
 
-    start_epoch_ms = time.time_ns() / 1_000_000
+    start_epoch_ms = now_ms()
     start_monotonic = time.monotonic()
 
     for replay_event in events:
@@ -81,49 +82,14 @@ def replay_events(events: list[ReplayEvent], speed: float = 1.0):
 
         wait_until(target)
 
-        elapsed_ms = (time.monotonic() - start_monotonic) * 1000
+        elapsed_ms = (time.monotonic() - start_monotonic) * 1000 # float
 
-        # timestamp_ms = int(start_epoch_ms + elapsed_ms)
-        timestamp_ms = round(start_epoch_ms + elapsed_ms)
+        timestamp_ms = truncate_ms(start_epoch_ms + elapsed_ms)
 
         yield InferenceEvent(
             timestamp_ms=timestamp_ms,
             **replay_event.event_data,
         )
-
-
-def produce_events(
-    events: list[ReplayEvent],
-    event_queue: Queue,
-    speed: float = 1.0,
-) -> None:
-    """Replay events independently of Redis ingestion.
-
-    Steps:
-        1. Replay events according to their temporal offsets.
-        2. Assign timestamps at their actual generation time.
-        3. Place generated events in the queue.
-        4. Signal the end of the replay.
-    """
-
-    try:
-        for event in replay_events(events, speed=speed):
-            event_queue.put(event)
-
-    finally:
-        event_queue.put(None)
-
-
-def consume_events(event_queue: Queue):
-    """Retrieve events from the queue until the replay finishes."""
-
-    while True:
-        event = event_queue.get()
-
-        if event is None:
-            break
-
-        yield event
 
 
 def run_batch_mode(
@@ -162,17 +128,6 @@ def run_live_mode(
     run_id: str,
     speed: float = 1.0,
 ) -> None:
-    """Replay workloads independently of Redis ingestion.
-
-    Steps:
-        1. Generate replay events for each workload.
-        2. Merge and sort events by temporal offset.
-        3. Create a thread-safe event queue.
-        4. Start an independent producer thread.
-        5. Consume and ingest events in the main thread.
-        6. Wait for the producer to finish.
-        7. Report ingestion statistics.
-    """
 
     if not math.isfinite(speed) or speed <= 0:
         raise ValueError("Speed must be positive and finite")
@@ -194,39 +149,19 @@ def run_live_mode(
     print(f"Replay speed: {speed}x")
     print("Starting live replay...", flush=True)
 
-    event_queue = Queue()
-
-    producer = Thread(
-        target=produce_events,
-        kwargs={
-            "events": events,
-            "event_queue": event_queue,
-            "speed": speed,
-        },
-        name="live-replay-producer",
-        daemon=True,
-    )
-
-    producer.start()
-
     stats = ingest(
         store=store,
-        events=consume_events(event_queue),
+        events=replay_events(events, speed=speed),
     )
-
-    producer.join()
 
     if sum(stats.values()) != len(events):
         raise RuntimeError(
             "Live replay finished without processing all events"
         )
 
-    summary = ", ".join(
-        f"{n} {k}" for k, n in stats.items()
-    )
+    summary = ", ".join(f"{n} {k}" for k, n in stats.items())
 
     print(f"Live replay completed -> {summary}")
-
 
 def main():
     parser = argparse.ArgumentParser(
@@ -273,6 +208,9 @@ def main():
 
     if args.mode == "batch" and args.speed != 1.0:
         parser.error("--speed is only supported in live mode")
+
+    if args.limit <= 0:
+        parser.error("--limit must be positive")
 
     client = redis.Redis.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379"),

@@ -1,5 +1,5 @@
 from app.schemas import InferenceEvent
-from app.utils.time import now_ms
+from app.utils.time import now_ms, truncate_ms
 
 from simulator.common import (
     load_workload,
@@ -52,9 +52,7 @@ def generate_batch_events(
             last_timestamp - request.timestamp
         ).total_seconds()
 
-        timestamp_ms = reference_ms - int(
-            time_before_last * 1000
-        )
+        timestamp_ms = truncate_ms(reference_ms - time_before_last * 1000)
 
         event = InferenceEvent(
             timestamp_ms=timestamp_ms,

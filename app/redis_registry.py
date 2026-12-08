@@ -18,7 +18,7 @@ from app.schemas import (
     ModelVersion,
 )
 
-from app.utils.time import now_ms
+from app.utils.time import now_ms, truncate_ms
 
 # Set of all model IDs, maintained with the model Hashes (like
 # versions:<model_id> for versions), so models can be listed without
@@ -97,7 +97,7 @@ class RedisRegistry:
                     # Generate the registration timestamp.
                     record = Model(
                         **model.model_dump(exclude={"created_at_ms"}),
-                        created_at_ms=now_ms(),
+                        created_at_ms=truncate_ms(now_ms()),
                     )
 
                     pipe.multi()
@@ -153,7 +153,7 @@ class RedisRegistry:
 
                     parent = Model.model_validate(model_data)
 
-                    created_at_ms = now_ms()
+                    created_at_ms = truncate_ms(now_ms())
 
                     # Ensure temporal consistency.
                     if created_at_ms < parent.created_at_ms:

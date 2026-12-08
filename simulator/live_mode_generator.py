@@ -1,7 +1,5 @@
 from dataclasses import dataclass
 
-from app.schemas import InferenceEvent
-
 from simulator.common import (
     load_workload,
     simulate_requests,
@@ -12,7 +10,7 @@ from simulator.common import (
 class ReplayEvent:
     """Simulated event prepared for live replay"""
 
-    offset_ms: float
+    offset_ms: float 
     event_data: dict
 
 
@@ -28,20 +26,17 @@ def generate_live_events(
     How it works: 
         1. Load requests, models and versions from Azure traces (given workload and limit)
         2. Return an empty list if no requests are available.
-        3. Set the first request's timestamp as the temporal reference.
+        3. Set the earliest request timestamp across all selected workloads as the global temporal reference.
         4. For each request:
-            a. Generate simulated inference data using the shared
-            simulation logic (version, latency, errors, etc.).
-            b. Calculate the elapsed time since the first request
-            in milliseconds (offset_ms).
-            c. Create a ReplayEvent containing the temporal offset
-            and the simulated inference data.
-        5. Return the list of ReplayEvent objects.
+            a. Generate simulated inference data using the shared simulation logic.
+            b. Calculate the temporal offset relative to the global reference in milliseconds.
+            c. Create a ReplayEvent.
+        5. Sort all ReplayEvents by their temporal offsets.
+        6. Return the sorted list of ReplayEvent objects.
 
     Note:
         The original temporal intervals between requests are preserved.
-        Final timestamps and execution delays are handled during ingestion,
-        not during event generation.
+        Final timestamps and execution delays are handled during ingestion, not during event generation.
     
     """
 
