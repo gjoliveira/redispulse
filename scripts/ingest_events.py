@@ -1,27 +1,61 @@
-"""Generate simulated inference events and store them in Redis.
 
-Each run gets its own run ID, used as a request-ID prefix, so repeated
-runs never collide with request IDs that Redis has already accepted.
-Run ``python -m scripts.init_db`` first.
+"""Generate simulated inference events and ingest them into Redis.
 
-    python -m scripts.ingest_events                      # 1000 per workload
-    python -m scripts.ingest_events --limit 20000        # full traces
-    python -m scripts.ingest_events --workload code --run-id demo1
+Usage:
+    python -m scripts.ingest_events
+        [--mode {live,batch}]
+        [--workload {conversation,code}]
+        [--limit N]
+        [--run-id RUN_ID]
+        [--speed SPEED]
+
+Defaults:
+    --mode: live
+    --workload: all workloads
+    --limit: 1000 requests per workload
+    --run-id: randomly generated
+    --speed: 1.0 (original replay speed)
 """
 
 import argparse
+import math
 import os
+import time
 import uuid
+
 from collections import Counter
 
 import redis
 
 from app.redis_events import RedisEventStore
-from simulator.generator import TRACE_FILES, generate_events
+from app.schemas import InferenceEvent
 
+from simulator.common import TRACE_FILES
+from simulator.batch_mode_generator import generate_batch_events
+from simulator.live_mode_generator import (
+    ReplayEvent,
+    generate_live_events,
+)
 
-def ingest(store: RedisEventStore, events) -> Counter:
-    """Ingest events one by one; count accepted, duplicate and rejected."""
+from app.utils.time import now_ms, truncate_ms
+
+def wait_until(target: float) -> None:
+    spin_threshold = 0.005  # 5 ms
+
+    remaining = target - time.monotonic()
+
+    if remaining > spin_threshold:
+        time.sleep(remaining - spin_threshold)
+
+    while time.monotonic() < target:
+        pass
+
+def ingest(
+    store: RedisEventStore,
+    events,
+) -> Counter:
+    """Ingest inference events into Redis and collect statistics."""
+
     stats = Counter()
 
     for event in events:
@@ -30,37 +64,187 @@ def ingest(store: RedisEventStore, events) -> Counter:
                 stats["accepted"] += 1
             else:
                 stats["duplicate"] += 1
+
         except ValueError as exc:
             stats[f"rejected ({exc})"] += 1
 
     return stats
 
 
+def replay_events(events: list[ReplayEvent], speed: float = 1.0):
+    """Generate inference events using a common temporal reference."""
+
+    start_epoch_ms = now_ms()
+    start_monotonic = time.monotonic()
+
+    for replay_event in events:
+        target = start_monotonic + replay_event.offset_ms / (1000 * speed)
+
+        wait_until(target)
+
+        elapsed_ms = (time.monotonic() - start_monotonic) * 1000 # float
+
+        timestamp_ms = truncate_ms(start_epoch_ms + elapsed_ms)
+
+        yield InferenceEvent(
+            timestamp_ms=timestamp_ms,
+            **replay_event.event_data,
+        )
+
+
+def run_batch_mode(
+    store: RedisEventStore,
+    workloads: list[str],
+    limit: int,
+    run_id: str,
+) -> None:
+    """Generate and ingest historical events without waiting."""
+
+    for workload in workloads:
+        events = generate_batch_events(
+            workload=workload,
+            limit=limit,
+            run_id=run_id,
+        )
+
+        stats = ingest(
+            store=store,
+            events=events,
+        )
+
+        summary = ", ".join(
+            f"{n} {k}" for k, n in stats.items()
+        )
+
+        print(
+            f"{workload}: {len(events)} generated -> {summary}"
+        )
+
+
+def run_live_mode(
+    store: RedisEventStore,
+    workloads: list[str],
+    limit: int,
+    run_id: str,
+    speed: float = 1.0,
+) -> None:
+
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("Speed must be positive and finite")
+
+    events = generate_live_events(
+        workloads=workloads,
+        limit=limit,
+        run_id=run_id,
+    )
+
+    if not events:
+        print("No events available for replay.")
+        return
+
+    duration_s = events[-1].offset_ms / (1000 * speed)
+
+    print(f"Events to replay: {len(events)}")
+    print(f"Expected duration: {duration_s:.2f} seconds")
+    print(f"Replay speed: {speed}x")
+    print("Starting live replay...", flush=True)
+
+    stats = ingest(
+        store=store,
+        events=replay_events(events, speed=speed),
+    )
+
+    if sum(stats.values()) != len(events):
+        raise RuntimeError(
+            "Live replay finished without processing all events"
+        )
+
+    summary = ", ".join(f"{n} {k}" for k, n in stats.items())
+
+    print(f"Live replay completed -> {summary}")
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--limit", type=int, default=1000,
-                        help="trace requests per workload (default 1000)")
-    parser.add_argument("--workload", choices=list(TRACE_FILES),
-                        help="only this workload (default: all)")
-    parser.add_argument("--run-id", default=uuid.uuid4().hex[:8],
-                        help="request-ID prefix (default: random)")
+    parser = argparse.ArgumentParser(
+        description=__doc__.strip().splitlines()[0]
+    )
+
+    parser.add_argument(
+        "--mode",
+        choices=["batch", "live"],
+        default="live",
+        help="ingestion mode (default: live)",
+    )
+
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=1000,
+        help="trace requests per workload (default: 1000)",
+    )
+
+    parser.add_argument(
+        "--workload",
+        choices=list(TRACE_FILES),
+        help="only this workload (default: all)",
+    )
+
+    parser.add_argument(
+        "--run-id",
+        default=uuid.uuid4().hex[:8],
+        help="request-ID prefix (default: random)",
+    )
+
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="Live replay speed multiplier (default: 1.0)",
+)
+
     args = parser.parse_args()
+
+    if not math.isfinite(args.speed) or args.speed <= 0:
+        parser.error("--speed must be positive and finite")
+
+    if args.mode == "batch" and args.speed != 1.0:
+        parser.error("--speed is only supported in live mode")
+
+    if args.limit <= 0:
+        parser.error("--limit must be positive")
 
     client = redis.Redis.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379"),
         decode_responses=True,
     )
+
     store = RedisEventStore(client)
-    workloads = [args.workload] if args.workload else list(TRACE_FILES)
+
+    workloads = (
+        [args.workload]
+        if args.workload
+        else list(TRACE_FILES)
+    )
 
     print(f"Run ID: {args.run_id}")
+    print(f"Mode: {args.mode}")
+    print(f"Workloads: {', '.join(workloads)}")
 
-    for workload in workloads:
-        events = generate_events(workload, limit=args.limit,
-                                 run_id=args.run_id)
-        stats = ingest(store, events)
-        summary = ", ".join(f"{n} {k}" for k, n in stats.items())
-        print(f"{workload}: {len(events)} generated -> {summary}")
+    if args.mode == "batch":
+        run_batch_mode(
+            store=store,
+            workloads=workloads,
+            limit=args.limit,
+            run_id=args.run_id,
+        )
+
+    else:
+        run_live_mode(
+            store=store,
+            workloads=workloads,
+            limit=args.limit,
+            run_id=args.run_id,
+            speed=args.speed,
+        )
 
 
 if __name__ == "__main__":
