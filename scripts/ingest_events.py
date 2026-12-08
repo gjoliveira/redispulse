@@ -110,6 +110,10 @@ def run_batch_mode(
             run_id=run_id,
         )
 
+        if not events:
+            print(f"{workload}: no events to ingest")
+            continue
+
         stats = ingest(
             store=store,
             events=events,

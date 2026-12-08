@@ -1,10 +1,13 @@
 import random
+import logging
 from collections import Counter
 
 from simulator.trace_loader import TraceRequest, load_trace
 
 from app.redis_registry import RedisRegistry
 from app.schemas import ModelVersion
+
+logger = logging.getLogger(__name__)
 
 
 # Note : We define latency as L = (100 + input_tokens * 0.02 + output_tokens * 6) * latency_factor * random_factor
@@ -44,18 +47,42 @@ def load_workload(
     limit: int = 10,
 ) -> tuple[list[TraceRequest], str, list[ModelVersion]]:
     """
-    Load trace requests and associated model versions from Redis.
+    Load trace requests and active model versions from Redis.
 
-    Args:
-        workload: Workload name (conversation or code).
-        registry: Redis registry used to retrieve model versions.
-        limit: Number of requests to load.
-
-    Returns:
-        - requests: List of trace requests.
-        - model_id: Model ID associated with the workload.
-        - versions: List of registered model versions.
+    Skip workloads associated with archived models or models
+    without active versions.
     """
+
+    model_id = f"llm-{workload}"
+
+    model = registry.get_model(model_id)
+
+    if model is None:
+        raise ValueError(f"Model {model_id} does not exist")
+
+    if model.status != "active":
+        logger.warning(
+            "Skipping workload '%s': model '%s' is archived",
+            workload,
+            model_id,
+        )
+        return [], model_id, []
+
+    versions = sorted(
+        [
+            version
+            for version in registry.list_versions(model_id)
+            if version.status == "active"
+        ],
+        key=lambda version: version.version_id,
+    )
+
+    if not versions:
+        logger.warning(
+            "Skipping workload '%s': no active versions available",
+            workload,
+        )
+        return [], model_id, []
 
     requests = load_trace(
         TRACE_FILES[workload],
@@ -63,17 +90,8 @@ def load_workload(
         limit=limit,
     )
 
-    model_id = f"llm-{workload}"
-
-    versions = sorted(
-        registry.list_versions(model_id), # Redis registry as source of truth
-        key=lambda version: version.version_id,
-    )
-
-    if len(versions) != 2:
-        raise ValueError("Expected two versions per model")
-
     return requests, model_id, versions
+
 
 def simulate_latency(
     request: TraceRequest,
@@ -159,7 +177,7 @@ def simulate_requests(
 
     for i, request in enumerate(requests):
 
-        version = versions[i % 2]
+        version = versions[i % len(versions)] # supports every number of active versions, not only 2. round-robin routing across all active versions
 
         latency_ms, error_type, error_message = simulate_outcome(
             request,
