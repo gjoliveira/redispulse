@@ -22,12 +22,14 @@
         <button type="button" data-window="60">60 min</button>
       </div>
       <label class="live"><input type="checkbox" id="live" checked> Auto-refresh 5 s</label>
+      <label class="live"><input type="checkbox" id="dev"> Developer view</label>
       <span class="status" id="status" aria-live="polite">Loading…</span>
     </div>
   </header>
 
   <!-- Overview: all versions at a glance -->
   <main id="view-overview" class="view" hidden>
+    <div class="dev-row"><span>KPI tiles</span><button type="button" class="dev-btn" data-dev="overview" aria-label="Show the queries behind the KPI tiles" title="Show queries">{ }</button></div>
     <section class="kpis" aria-label="All versions">
       <div class="kpi"><div class="label">Requests</div><div class="value" id="o-requests">—</div><div class="sub" id="o-throughput"></div></div>
       <div class="kpi"><div class="label">Error rate</div><div class="value" id="o-errorrate">—</div></div>
@@ -38,6 +40,7 @@
     <section class="panel">
       <div class="panel-head">
         <h2>Performance by version</h2>
+        <button type="button" class="dev-btn" data-dev="overview" aria-label="Show the queries behind Performance by version" title="Show queries">{ }</button>
       </div>
       <div class="scroll table-scroll">
         <table class="data sortable" id="versions-table">
@@ -61,6 +64,7 @@
           <label>Version <select id="a-version" aria-label="Version shown in the Recent activity chart"></select></label>
           <a class="btn" id="a-investigate" href="#/investigate">Investigate version →</a>
         </div>
+        <button type="button" class="dev-btn" data-dev="activity" aria-label="Show the queries behind Recent activity" title="Show queries">{ }</button>
       </div>
       <div id="activity" class="activity"></div>
       <div class="legend">
@@ -78,6 +82,7 @@
       <span class="meta" id="i-meta"></span>
     </div>
 
+    <div class="dev-row"><span>KPI tiles</span><button type="button" class="dev-btn" data-dev="i-kpis" aria-label="Show the queries behind the KPI tiles" title="Show queries">{ }</button></div>
     <section class="kpis" aria-label="Selected version">
       <div class="kpi"><div class="label">Requests</div><div class="value" id="i-requests">—</div><div class="sub" id="i-throughput"></div></div>
       <div class="kpi"><div class="label">Errors</div><div class="value" id="i-errors">—</div><div class="sub" id="i-errorrate"></div></div>
@@ -94,6 +99,7 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Recent events</h2>
+          <button type="button" class="dev-btn" data-dev="i-events" aria-label="Show the queries behind Recent events" title="Show queries">{ }</button>
         </div>
         <div class="chart-box" id="i-chart"></div>
         <div class="scroll short">
@@ -106,7 +112,7 @@
 
       <div class="stack">
         <section class="panel">
-          <div class="panel-head"><h2>Compare</h2></div>
+          <div class="panel-head"><h2>Compare</h2><button type="button" class="dev-btn" data-dev="compare" aria-label="Show the queries behind Compare" title="Show queries">{ }</button></div>
           <div class="row-controls">
             <label>with <select id="cmp-b"></select></label>
             <button type="button" class="btn" id="cmp-run">Compare</button>
@@ -115,7 +121,7 @@
         </section>
 
         <section class="panel">
-          <div class="panel-head"><h2>Error search</h2></div>
+          <div class="panel-head"><h2>Error search</h2><button type="button" class="dev-btn" data-dev="errors" aria-label="Show the queries behind Error search" title="Show queries">{ }</button></div>
           <form class="row-controls" id="search-form">
             <input type="text" id="kw" placeholder="e.g. timeout" autocomplete="off">
             <label class="inline"><input type="checkbox" id="kw-scope" checked> this version only</label>
@@ -131,6 +137,15 @@
       </div>
     </div>
   </main>
+
+  <!-- Developer view: the API call and Redis commands behind a panel -->
+  <aside id="dev-drawer" class="drawer" hidden aria-labelledby="dev-title">
+    <div class="drawer-head">
+      <h2 id="dev-title"></h2>
+      <button type="button" class="btn" id="dev-close">Close</button>
+    </div>
+    <div id="dev-body"></div>
+  </aside>
 
   <footer>Simulated data based on the Azure LLM inference trace; not measured Azure performance.</footer>
 

@@ -161,6 +161,7 @@ function selectVersion(id) {
   state.version = id;
   history.replaceState(null, "", hashFor(state.view, id));
   syncSelection();
+  if (devPanel) renderDev();
 }
 
 // Show the selected version in every control that displays it.
@@ -223,6 +224,7 @@ async function refresh() {
     lastRefreshAt = Date.now();
     status.textContent = `Updated ${new Date().toLocaleTimeString()}`;
     status.classList.remove("error");
+    if (devPanel) renderDev();
   } catch (e) {
     console.error(e);
     let msg = "Update failed";
@@ -588,6 +590,8 @@ async function searchErrors(event) {
     keyword: kw, limit: 50, start_ms: windowStart(), end_ms: Date.now(),
   });
   if ($("kw-scope").checked && state.version) params.set("version_id", state.version);
+  lastSearch = Object.fromEntries(params);
+  if (devPanel) renderDev();
   show("Searching…");
   try {
     const hits = await api(`/errors?${params}`);
@@ -601,6 +605,214 @@ async function searchErrors(event) {
   } catch (e) {
     show(e.status === 422 ? `Invalid search: ${e.message}` : `Search failed: ${e.message}`);
   }
+}
+
+// --- developer view: the Redis queries behind each panel -------------------
+//
+// For the demo. The queries are rebuilt here from the current state (version,
+// window, keyword), following app/redis_events.py, app/redis_registry.py and
+// app/redis_functions.lua; nothing is captured from the server. If a query
+// changes there, update it here too.
+
+const DEV_KEY = "redispulse.dev";
+let devPanel = null;        // panel whose queries the drawer shows
+let lastSearch = null;      // parameters of the last error search
+
+// redis-cli argument: quoted only when needed (single quotes keep "\" as is).
+const cliArg = (a) => (/^[A-Za-z0-9_:.+\-()<>]+$/.test(String(a))
+  ? String(a) : `'${String(a).replace(/'/g, "\\'")}'`);
+
+const q = (id, args, per) => {
+  const text = args.map(cliArg).join(" ");
+  return { id, show: text, copy: text, per };
+};
+
+// FCALL window_metrics: per-minute keys collapsed on screen, copied in full.
+function fcall(id, v, w, per) {
+  const current = Math.floor(Date.now() / 60_000) * 60_000;
+  const mins = Array.from({ length: w }, (_, i) => current - i * 60_000);
+  const keys = [`version:${v}`, ...mins.map((m) => `metrics:${v}:${m}`),
+    ...mins.map((m) => `latency:${v}:${m}`), `latency-merge:${v}`];
+  return {
+    id, per,
+    show: `FCALL window_metrics ${keys.length} version:${v} metrics:${v}:<minute>×${w} ` +
+      `latency:${v}:<minute>×${w} latency-merge:${v} ${w} ${w * 60}`,
+    copy: ["FCALL", "window_metrics", keys.length, ...keys, w, w * 60].map(cliArg).join(" "),
+    inside: [
+      { id: `${id}a`, line: `HMGET metrics:${v}:<minute> total errors latency_sum_ms`, per: `× ${w} minutes` },
+      { id: `${id}b`, line: `TDIGEST.MERGE latency-merge:${v} <n> latency:${v}:<minute> …` },
+      { id: `${id}c`, line: `TDIGEST.QUANTILE latency-merge:${v} 0.5 0.95 0.99` },
+    ],
+  };
+}
+
+// How each metric comes out of one FCALL (id), for a window of w minutes.
+const metricValues = (id, w) => [
+  ["Requests", `Σ total  [${id}a]`],
+  ["Errors", `Σ errors  [${id}a]`],
+  ["Error rate", `Σ errors / Σ total  [${id}a]`],
+  ["req/s", `Σ total / ${w * 60}  [${id}a]`],
+  ["Avg latency", `Σ latency_sum_ms / Σ total  [${id}a]`],
+  ["p50 / p95 / p99", `0.5 / 0.95 / 0.99  [${id}c]`],
+];
+
+const eventQueries = (v) => [
+  q(1, ["TIME"]),
+  q(2, ["XREVRANGE", `events:${v}`, "+", `(${Date.now() - 86_400_000}-0`, "COUNT", EVENTS_LIMIT]),
+];
+
+const escapeTag = (v) => v.replace(/([^A-Za-z0-9_])/g, "\\$1");
+
+const DEV_PANELS = {
+  overview() {
+    const w = state.window;
+    const m = registry[0]?.model_id || "<model_id>";
+    const v = registry[0]?.version_id || "<version_id>";
+    return {
+      title: "KPI tiles · Performance by version",
+      queries: [
+        q(1, ["SMEMBERS", "models"]),
+        q(2, ["HGETALL", `model:${m}`], "per model"),
+        q(3, ["SMEMBERS", `versions:${m}`], "per model"),
+        q(4, ["HGETALL", `version:${v}`], "per version"),
+        fcall(5, v, w, "per version"),
+      ],
+      values: [
+        { label: "Performance by version (one row per version)", rows: [
+          ["Model", "name  [2]"],
+          ["Version", "version_id, version_label  [4]"],
+          ["Requests", "Σ total  [5a]"],
+          ["Error rate", "Σ errors / Σ total  [5a]"],
+          ["Avg latency", "Σ latency_sum_ms / Σ total  [5a]"],
+          ["p95 latency", "0.95 quantile  [5c]"],
+        ] },
+        { label: "KPI tiles (all versions)", rows: [
+          ["Requests", "Σ Requests of all rows"],
+          ["req/s", `Requests / ${w * 60}`],
+          ["Errors", "Σ errors of all rows  [5a]"],
+          ["Error rate", "Errors / Requests"],
+          ["Avg latency", "Σ (Avg latency × Requests) / Requests"],
+        ] },
+      ],
+    };
+  },
+  activity() {
+    return {
+      title: "Recent activity",
+      queries: eventQueries(state.version || "<version_id>"),
+      values: [{ rows: [
+        ["Each point", `one entry of [2] with timestamp_ms ≥ now − ${fWindow(state.window)}`],
+        ["x", "timestamp_ms  [2]"],
+        ["y", "latency_ms  [2]"],
+        ["Dot / cross", "status  [2]"],
+      ] }],
+    };
+  },
+  "i-kpis"() {
+    return {
+      title: "KPI tiles",
+      queries: [fcall(1, state.version || "<version_id>", state.window)],
+      values: [{ rows: metricValues(1, state.window) }],
+    };
+  },
+  "i-events"() {
+    return {
+      title: "Recent events",
+      queries: eventQueries(state.version || "<version_id>"),
+      values: [{ rows: [
+        ["Chart points", `entries of [2] with timestamp_ms ≥ now − ${fWindow(state.window)}`],
+        ["Table rows", "newest 25 of those"],
+        ["Time", "timestamp_ms  [2]"],
+        ["Request", "request_id  [2]"],
+        ["Latency", "latency_ms  [2]"],
+        ["Status", "status  [2]"],
+        ["Error", "error_type  [2]"],
+      ] }],
+    };
+  },
+  compare() {
+    const a = state.version || "<version_a>", w = state.window;
+    const b = state.compareWith || $("cmp-b").value || "<version_b>";
+    return {
+      title: "Compare",
+      queries: [fcall(1, a, w), fcall(2, b, w)],
+      values: [{ label: `${a} from [1], ${b} from [2]`, rows: [
+        ["Requests", "Σ total  [1a] [2a]"],
+        ["Errors", "Σ errors  [1a] [2a]"],
+        ["Error rate", "Σ errors / Σ total  [1a] [2a]"],
+        ["Avg latency", "Σ latency_sum_ms / Σ total  [1a] [2a]"],
+        ["p50 / p95 / p99", "0.5 / 0.95 / 0.99  [1c] [2c]"],
+      ] }],
+    };
+  },
+  errors() {
+    const p = lastSearch || {
+      keyword: $("kw").value.trim() || "<keyword>", limit: 50,
+      start_ms: windowStart(), end_ms: Date.now(),
+      version_id: $("kw-scope").checked ? state.version : null,
+    };
+    const filters = ["@status:{error}", `@error_message:${p.keyword}`];
+    if (p.version_id) filters.push(`@version_id:{${escapeTag(p.version_id)}}`);
+    filters.push(`@timestamp_ms:[${p.start_ms} ${p.end_ms}]`);
+    return {
+      title: "Error search",
+      queries: [
+        q(1, ["FT.SEARCH", "idx:events", filters.join(" "), "NOCONTENT",
+          "SORTBY", "timestamp_ms", "DESC", "LIMIT", 0, p.limit, "DIALECT", 2]),
+        q(2, ["HGETALL", "event:<request_id>"], "per key returned by [1]"),
+      ],
+      values: [{ rows: [
+        ["Rows", "keys returned by [1], newest first"],
+        ["Time", "timestamp_ms  [2]"],
+        ["Request", "request_id  [2]"],
+        ["Version", "version_id  [2]"],
+        ["Message", "error_message  [2]"],
+      ] }],
+    };
+  },
+};
+
+function renderDev() {
+  for (const b of document.querySelectorAll(".dev-btn")) {
+    b.classList.toggle("active", b.dataset.dev === devPanel);
+  }
+  const drawer = $("dev-drawer");
+  if (!devPanel) { drawer.hidden = true; return; }
+  const spec = DEV_PANELS[devPanel]();
+  $("dev-title").textContent = spec.title;
+
+  const query = (c) => {
+    const copy = h("button", { type: "button", class: "btn copy" }, "Copy");
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(c.copy); copy.textContent = "Copied"; }
+      catch { copy.textContent = "Failed"; }
+      setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+    });
+    return h("li", { class: "dev-q" },
+      h("span", { class: "qid" }, `[${c.id}]`),
+      h("div", { class: "dev-cmd" },
+        h("pre", {}, c.show, c.per ? h("span", { class: "times" }, `   ${c.per}`) : null), copy,
+        c.inside ? h("ul", { class: "dev-inside" }, ...c.inside.map((x) => h("li", {},
+          h("span", { class: "qid" }, `[${x.id}]`), x.line,
+          x.per ? h("span", { class: "times" }, `   ${x.per}`) : null))) : null));
+  };
+
+  $("dev-body").replaceChildren(
+    h("h3", {}, "Queries"),
+    h("ol", { class: "dev-queries" }, ...spec.queries.map(query)),
+    h("h3", {}, "Values"),
+    ...spec.values.map((g) => h("div", { class: "dev-values" },
+      g.label ? h("div", { class: "dev-group" }, g.label) : null,
+      h("table", { class: "data" }, h("tbody", {}, ...g.rows.map(([name, formula]) =>
+        h("tr", {}, h("td", {}, name), h("td", { class: "mono" }, formula))))))),
+  );
+  drawer.hidden = false;
+}
+
+function setDev(on) {
+  document.body.classList.toggle("dev", on);
+  localStorage.setItem(DEV_KEY, on ? "1" : "");
+  if (!on) { devPanel = null; renderDev(); }
 }
 
 // --- wiring -----------------------------------------------------------------
@@ -625,6 +837,19 @@ function init() {
   $("cmp-run").addEventListener("click", runCompare);
   $("search-form").addEventListener("submit", searchErrors);
   $("live").addEventListener("change", (e) => setLive(e.target.checked));
+  $("dev").checked = localStorage.getItem(DEV_KEY) === "1";
+  setDev($("dev").checked);
+  $("dev").addEventListener("change", (e) => setDev(e.target.checked));
+  for (const b of document.querySelectorAll(".dev-btn")) {
+    b.addEventListener("click", () => {
+      devPanel = devPanel === b.dataset.dev ? null : b.dataset.dev;
+      renderDev();
+    });
+  }
+  $("dev-close").addEventListener("click", () => { devPanel = null; renderDev(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && devPanel) { devPanel = null; renderDev(); }
+  });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
   window.addEventListener("hashchange", render);
   // Charts are drawn at their real pixel width, so redraw on resize.
