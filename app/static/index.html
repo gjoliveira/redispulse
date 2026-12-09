@@ -30,15 +30,14 @@
   <main id="view-overview" class="view" hidden>
     <section class="kpis" aria-label="All versions">
       <div class="kpi"><div class="label">Requests</div><div class="value" id="o-requests">—</div><div class="sub" id="o-throughput"></div></div>
-      <div class="kpi"><div class="label">Error rate</div><div class="value" id="o-errorrate">—</div><div class="sub">errors / requests, all versions</div></div>
-      <div class="kpi"><div class="label">Errors</div><div class="value" id="o-errors">—</div><div class="sub">failed requests</div></div>
-      <div class="kpi"><div class="label">Avg latency</div><div class="value" id="o-latency">—</div><div class="sub">mean over all requests</div></div>
+      <div class="kpi"><div class="label">Error rate</div><div class="value" id="o-errorrate">—</div></div>
+      <div class="kpi"><div class="label">Errors</div><div class="value" id="o-errors">—</div></div>
+      <div class="kpi"><div class="label">Avg latency</div><div class="value" id="o-latency">—</div></div>
     </section>
 
     <section class="panel">
       <div class="panel-head">
         <h2>Performance by version</h2>
-        <span class="hint">Grouped by model · click a column to sort within models, a row to chart it</span>
       </div>
       <div class="scroll table-scroll">
         <table class="data sortable" id="versions-table">
@@ -62,7 +61,6 @@
           <label>Version <select id="a-version" aria-label="Version shown in the Recent activity chart"></select></label>
           <a class="btn" id="a-investigate" href="#/investigate">Investigate version →</a>
         </div>
-        <span class="hint" id="activity-caption"></span>
       </div>
       <div id="activity" class="activity"></div>
       <div class="legend">
@@ -89,7 +87,6 @@
           <div><span>avg</span><b>—</b></div><div><span>p50</span><b>—</b></div>
           <div><span>p95</span><b>—</b></div><div><span>p99</span><b>—</b></div>
         </div>
-        <div class="sub" id="i-latency-note"></div>
       </div>
     </section>
 
@@ -97,7 +94,6 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Recent events</h2>
-          <span class="hint" id="i-events-caption"></span>
         </div>
         <div class="chart-box" id="i-chart"></div>
         <div class="scroll short">
@@ -110,7 +106,7 @@
 
       <div class="stack">
         <section class="panel">
-          <div class="panel-head"><h2>Compare</h2><span class="hint">same time window</span></div>
+          <div class="panel-head"><h2>Compare</h2></div>
           <div class="row-controls">
             <label>with <select id="cmp-b"></select></label>
             <button type="button" class="btn" id="cmp-run">Compare</button>
@@ -119,7 +115,7 @@
         </section>
 
         <section class="panel">
-          <div class="panel-head"><h2>Error search</h2><span class="hint">error messages, single keyword</span></div>
+          <div class="panel-head"><h2>Error search</h2></div>
           <form class="row-controls" id="search-form">
             <input type="text" id="kw" placeholder="e.g. timeout" autocomplete="off">
             <label class="inline"><input type="checkbox" id="kw-scope" checked> this version only</label>

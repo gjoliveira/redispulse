@@ -81,10 +81,6 @@ const fAxis = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v
 // "5 min", "15 min", "60 min"
 const fWindow = (w) => `${w} min`;
 
-function fSpan(ms) {
-  const sec = Math.round(ms / 1000);
-  return sec < 90 ? `${sec} s` : `${Math.round(sec / 60)} min`;
-}
 
 // --- API --------------------------------------------------------------------
 
@@ -282,7 +278,6 @@ async function refreshOverview() {
 // Chart another version right away, without a full refresh.
 async function loadActivity() {
   const id = state.version, w = state.window;
-  $("activity-caption").textContent = "Loading…";
   try {
     const events = await eventsOf(id);
     if (id === state.version && w === state.window &&
@@ -364,17 +359,13 @@ function renderVersionTable(rows) {
 // --- recent activity: latency of the selected version's latest events ------
 
 // One chart for the selected version, whatever the number of versions. It
-// shows the latest events (at most EVENTS_LIMIT) that fall inside the window,
-// and the caption states the span they actually cover, which can be much
-// shorter than the window when traffic is high.
+// shows the latest events (at most EVENTS_LIMIT) that fall inside the window.
 function renderActivity(events) {
   lastEvents = events;
   const container = $("activity");
-  const caption = $("activity-caption");
   const v = findVersion(state.version);
 
   if (!v || !events) {
-    caption.textContent = "";
     container.replaceChildren(h("p", { class: "empty" },
       "No versions registered. Run python -m scripts.init_db."));
     return;
@@ -382,7 +373,6 @@ function renderActivity(events) {
   const since = windowStart();
   const recent = events.filter((e) => e.timestamp_ms >= since);
   if (!recent.length) {
-    caption.textContent = "";
     container.replaceChildren(h("p", { class: "empty" },
       `No requests for ${v.version_id} in the last ${fWindow(state.window)}. ` +
       "Start a replay: python -m scripts.ingest_events"));
@@ -391,10 +381,6 @@ function renderActivity(events) {
 
   const now = Date.now();
   const tMin = Math.min(...recent.map((e) => e.timestamp_ms));
-  const failed = recent.filter((e) => e.status === "error").length;
-  caption.textContent =
-    `latest ${recent.length} events (max ${EVENTS_LIMIT}) · ${failed} failed · ` +
-    `covers the last ${fSpan(now - tMin)} of the ${fWindow(state.window)} window`;
   container.replaceChildren(latencyChart(recent, {
     tMin, tMax: now,
     yMax: Math.max(...recent.map((e) => e.latency_ms)),
@@ -517,14 +503,10 @@ async function refreshInvestigate() {
   $("i-errorrate").textContent = m.request_count ? `${fPct(m.error_rate)} error rate` : "no requests";
   const stats = [m.average_latency_ms, m.p50_latency_ms, m.p95_latency_ms, m.p99_latency_ms];
   $("i-latency").querySelectorAll("b").forEach((b, i) => withUnit(b, fMs(stats[i]), "ms"));
-  $("i-latency-note").textContent = "p50 / p95 / p99 estimated by Redis from per-minute t-digests";
 
   const since = windowStart();
   const recent = events.filter((e) => e.timestamp_ms >= since);
   const now = Date.now();
-  $("i-events-caption").textContent = recent.length
-    ? `latest ${recent.length} (max ${EVENTS_LIMIT}) · last ${fSpan(now - Math.min(...recent.map((e) => e.timestamp_ms)))}`
-    : "";
   $("i-chart").replaceChildren(latencyChart(recent, {
     tMin: recent.length ? Math.min(...recent.map((e) => e.timestamp_ms)) : since,
     tMax: now,
