@@ -81,7 +81,7 @@ def now(monkeypatch):
     """
     real_now = int(time.time() * 1000)
     fixed = real_now // MINUTE_MS * MINUTE_MS - 60 * MINUTE_MS + 30_000
-    monkeypatch.setattr(redis_events, "_now_ms", lambda: fixed)
+    monkeypatch.setattr(redis_events, "now_ms", lambda: fixed)
     return fixed
 
 
@@ -110,6 +110,7 @@ def add_version(registry, uid):
             version_id=f"{uid}-{suffix}",
             model_id=model_id,
             version_label=suffix,
+            context_window=4096,
         )
 
         assert registry.create_version(v)
@@ -120,6 +121,7 @@ def add_version(registry, uid):
         return stored_version
 
     return _add
+
 
 @pytest.fixture
 def version(model, add_version):
