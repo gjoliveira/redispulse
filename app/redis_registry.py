@@ -152,6 +152,12 @@ class RedisRegistry:
                         return False
 
                     parent = Model.model_validate(model_data)
+                    # Prevent new deployments for archived models.
+                    if parent.status == "archived":
+                        pipe.unwatch()
+                        raise ValueError(
+                            "Cannot create a version for an archived model"
+                        )
 
                     created_at_ms = truncate_ms(now_ms())
 
@@ -189,10 +195,16 @@ class RedisRegistry:
 
     def list_versions(self, model_id: str) -> list[ModelVersion]:
         """
-        List all versions of a model. Returns an empty list if the model does not exist or has no versions.
+        List all versions of a model, ordered by registration timestamp (descending) and version ID (ascending).
+
+        Returns an empty list if the model exists but has no versions.
+        Raises ValueError if the model does not exist.
+
         Each version is a hash with fields corresponding to the ModelVersion schema.
+
         - Hash key: version:<version_id>
-        - Fields: version_id, model_id, version_label, status, created_at_ms
+        - Fields: version_id, model_id, version_label, context_window,
+        status, created_at_ms
         - Set key: versions:<model_id>
         - Members: version_id
         """
@@ -271,11 +283,59 @@ class RedisRegistry:
 
     def archive_model(self, model_id: str) -> Model | None:
         """
-        Archive a model. Returns the updated model, or None if the model does not exist.
+        Archive a model and all its associated versions atomically.
+        Returns the updated model, or None if the model does not exist.
         """
-        return self._update_hash(
-            f"model:{model_id}", {"status": "archived"}, Model
-        )
+        model_key = f"model:{model_id}"
+        versions_key = f"versions:{model_id}"
+
+        with self.client.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(model_key, versions_key)
+
+                    model_data = pipe.hgetall(model_key)
+
+                    if not model_data:
+                        pipe.unwatch()
+                        return None
+
+                    version_ids = pipe.smembers(versions_key)
+
+                    version_keys = [
+                        f"version:{version_id}"
+                        for version_id in version_ids
+                    ]
+
+                    if version_keys:
+                        pipe.watch(*version_keys)
+
+                    for version_key in version_keys:
+                        if not pipe.exists(version_key):
+                            # Validate the watched snapshot before reporting
+                            # a database inconsistency.
+                            pipe.multi()
+                            pipe.execute()
+
+                            raise ValueError("Associated version does not exist")
+
+                    updated_model = Model.model_validate(
+                        {**model_data, "status": "archived"}
+                    )
+
+                    pipe.multi()
+
+                    pipe.hset(model_key, "status", "archived")
+
+                    for version_key in version_keys:
+                        pipe.hset(version_key, "status", "archived")
+
+                    pipe.execute()
+
+                    return updated_model
+
+                except redis.WatchError:
+                    continue
 
     def update_version(
         self,

@@ -28,6 +28,7 @@ from collections import Counter
 import redis
 
 from app.redis_events import RedisEventStore
+from app.redis_registry import RedisRegistry
 from app.schemas import InferenceEvent
 
 from simulator.common import TRACE_FILES
@@ -94,6 +95,7 @@ def replay_events(events: list[ReplayEvent], speed: float = 1.0):
 
 def run_batch_mode(
     store: RedisEventStore,
+    registry: RedisRegistry,
     workloads: list[str],
     limit: int,
     run_id: str,
@@ -103,9 +105,14 @@ def run_batch_mode(
     for workload in workloads:
         events = generate_batch_events(
             workload=workload,
+            registry=registry,
             limit=limit,
             run_id=run_id,
         )
+
+        if not events:
+            print(f"{workload}: no events to ingest")
+            continue
 
         stats = ingest(
             store=store,
@@ -123,6 +130,7 @@ def run_batch_mode(
 
 def run_live_mode(
     store: RedisEventStore,
+    registry: RedisRegistry,
     workloads: list[str],
     limit: int,
     run_id: str,
@@ -134,6 +142,7 @@ def run_live_mode(
 
     events = generate_live_events(
         workloads=workloads,
+        registry=registry,
         limit=limit,
         run_id=run_id,
     )
@@ -218,6 +227,7 @@ def main():
     )
 
     store = RedisEventStore(client)
+    registry = RedisRegistry(client)
 
     workloads = (
         [args.workload]
@@ -232,6 +242,7 @@ def main():
     if args.mode == "batch":
         run_batch_mode(
             store=store,
+            registry=registry,
             workloads=workloads,
             limit=args.limit,
             run_id=args.run_id,
@@ -240,6 +251,7 @@ def main():
     else:
         run_live_mode(
             store=store,
+            registry=registry,
             workloads=workloads,
             limit=args.limit,
             run_id=args.run_id,

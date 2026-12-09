@@ -1,8 +1,13 @@
-import json
 import random
+import logging
 from collections import Counter
 
 from simulator.trace_loader import TraceRequest, load_trace
+
+from app.redis_registry import RedisRegistry
+from app.schemas import ModelVersion
+
+logger = logging.getLogger(__name__)
 
 
 # Note : We define latency as L = (100 + input_tokens * 0.02 + output_tokens * 6) * latency_factor * random_factor
@@ -36,17 +41,48 @@ REJECTION_LATENCY_MS = {
 }
 
 
-def load_workload(workload: str, limit: int = 10):
+def load_workload(
+    workload: str,
+    registry: RedisRegistry,
+    limit: int = 10,
+) -> tuple[list[TraceRequest], str, list[ModelVersion]]:
     """
-    Load trace requests and associated model versions
-        - workload: str - workload name (conversation or code)
-        - limit: int - number of requests to load
-    
-    Returns:
-        - requests: list[TraceRequest] - list of TraceRequest instances
-        - model_id: str - model id for the workload
-        - versions: list[dict] - list of model versions for the workload
+    Load trace requests and active model versions from Redis.
+
+    Skip workloads associated with archived models or models
+    without active versions.
     """
+
+    model_id = f"llm-{workload}"
+
+    model = registry.get_model(model_id)
+
+    if model is None:
+        raise ValueError(f"Model {model_id} does not exist")
+
+    if model.status != "active":
+        logger.warning(
+            "Skipping workload '%s': model '%s' is archived",
+            workload,
+            model_id,
+        )
+        return [], model_id, []
+
+    versions = sorted(
+        [
+            version
+            for version in registry.list_versions(model_id)
+            if version.status == "active"
+        ],
+        key=lambda version: version.version_id,
+    )
+
+    if not versions:
+        logger.warning(
+            "Skipping workload '%s': no active versions available",
+            workload,
+        )
+        return [], model_id, []
 
     requests = load_trace(
         TRACE_FILES[workload],
@@ -54,30 +90,17 @@ def load_workload(workload: str, limit: int = 10):
         limit=limit,
     )
 
-    with open("config/models.json") as file:
-        config = json.load(file)
-
-    model_id = f"llm-{workload}"
-
-    versions = [
-        version
-        for version in config["versions"]
-        if version["model_id"] == model_id
-    ]
-
-    if len(versions) != 2:
-        raise ValueError("Expected two versions per model")
-
     return requests, model_id, versions
+
 
 def simulate_latency(
     request: TraceRequest,
-    version: dict,
+    version: ModelVersion,
     rng: random.Random,
 ) -> float:
     """Simulate the latency of a complete generation"""
 
-    is_new_version = version["version_label"] == "v1.1"
+    is_new_version = version.version_label == "v1.1"
     latency_factor = 0.8 if is_new_version else 1.0
 
     base_latency = (
@@ -94,7 +117,7 @@ def simulate_latency(
 
 def simulate_outcome(
     request: TraceRequest,
-    version: dict,
+    version: ModelVersion,
     rng: random.Random,
     accepted_per_second: Counter,
 ) -> tuple[float, str | None, str | None]:
@@ -108,7 +131,7 @@ def simulate_outcome(
     """
 
     second = (
-        version["version_id"],
+        version.version_id,
         request.timestamp.replace(microsecond=0),
     )
 
@@ -122,7 +145,7 @@ def simulate_outcome(
     accepted_per_second[second] += 1
 
     # 2. Prompt size
-    if request.input_tokens > version["context_window"]:
+    if request.input_tokens > version.context_window:
         return (
             round(rng.uniform(*REJECTION_LATENCY_MS["context_length"]), 2),
             *CONTEXT_LENGTH,
@@ -140,7 +163,7 @@ def simulate_outcome(
 def simulate_requests(
     requests: list[TraceRequest],
     model_id: str,
-    versions: list[dict],
+    versions: list[ModelVersion],
     workload: str,
     seed: int = 42,
     run_id: str | None = None,
@@ -154,7 +177,7 @@ def simulate_requests(
 
     for i, request in enumerate(requests):
 
-        version = versions[i % 2]
+        version = versions[i % len(versions)] # supports every number of active versions, not only 2. round-robin routing across all active versions
 
         latency_ms, error_type, error_message = simulate_outcome(
             request,
@@ -168,7 +191,7 @@ def simulate_requests(
         yield request, {
             "request_id": f"{prefix}{workload}-{i + 1:05d}",
             "model_id": model_id,
-            "version_id": version["version_id"],
+            "version_id": version.version_id,
             "input_tokens": request.input_tokens,
             "output_tokens": request.output_tokens,
             "latency_ms": latency_ms,

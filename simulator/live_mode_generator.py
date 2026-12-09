@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from app.redis_registry import RedisRegistry
+
 from simulator.common import (
     load_workload,
     simulate_requests,
@@ -16,6 +18,7 @@ class ReplayEvent:
 
 def generate_live_events(
     workloads: list[str],
+    registry: RedisRegistry,
     limit: int = 10,
     seed: int = 42,
     run_id: str | None = None,
@@ -24,7 +27,7 @@ def generate_live_events(
     Prepare simulated inference events for live replay
     
     How it works: 
-        1. Load requests, models and versions from Azure traces (given workload and limit)
+        1. Load requests from Azure traces and associated model versions from Redis.
         2. Return an empty list if no requests are available.
         3. Set the earliest request timestamp across all selected workloads as the global temporal reference.
         4. For each request:
@@ -45,6 +48,7 @@ def generate_live_events(
     for workload in workloads:
         requests, model_id, versions = load_workload(
             workload=workload,
+            registry=registry,
             limit=limit,
         )
 

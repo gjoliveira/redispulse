@@ -39,6 +39,7 @@ class ModelVersionCreate(BaseModel):
     version_id: str
     model_id: str
     version_label: str
+    context_window: int = Field(gt=0)
     status: Literal["active", "archived"] = "active"
 
 # ModelVersion inherits from ModelVersionCreate all fields required to create a model version
