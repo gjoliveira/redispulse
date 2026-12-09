@@ -1,259 +1,660 @@
 "use strict";
 
-// The dashboard is served by the same FastAPI app, so the API is same-origin.
-const api = async (path) => {
-  const res = await fetch(path);
-  if (!res.ok) throw new Error(`${path} -> ${res.status}`);
-  return res.json();
+// RedisPulse dashboard. Plain JS over the existing REST API (same origin).
+//
+// The current view, selected version and time window live in the URL hash
+// (#/overview?w=15&v=<version>, #/investigate/<version>?w=15), so refreshes
+// and reloads keep them. The overview's Recent activity chart and the
+// Investigate view share the same selected version. All API data is inserted
+// with textContent / DOM nodes, never as HTML, so event fields and error
+// messages cannot inject markup.
+
+const WINDOWS = [5, 15, 60];   // minutes, the windows the API accepts
+const REFRESH_MS = 5000;
+const EVENTS_LIMIT = 100;   // API maximum for the latest-events query
+
+const state = {
+  view: "overview",
+  version: null,
+  window: 15,
+  sort: { key: "error_rate", asc: false },
+  compareWith: null,
 };
+
+let registry = [];          // [{version_id, version_label, status, model_id, model_name}]
+let registryKey = "";
+let busy = false;
+let pending = false;
+let lastRows = [];         // overview rows, re-sorted without refetching
+let lastInvestigated = null;
+let lastEvents = null;     // events last charted in Recent activity, redrawn on resize
+let lastRefreshAt = 0;
+
+// --- DOM helpers (safe: text is always a text node) -------------------------
 
 const $ = (id) => document.getElementById(id);
 
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  setAttrs(el, attrs);
+  el.append(...children.filter((c) => c != null).map(node));
+  return el;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function s(tag, attrs = {}, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  setAttrs(el, attrs);
+  el.append(...children.filter((c) => c != null).map(node));
+  return el;
+}
+
+function setAttrs(el, attrs) {
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+}
+
+const node = (c) => (c instanceof Node ? c : document.createTextNode(String(c)));
+
+// A number followed by a smaller unit, e.g. "412 ms".
+function withUnit(el, text, unit) {
+  el.replaceChildren(text);
+  if (unit && text !== "—") el.append(h("span", { class: "unit" }, unit));
+}
+
 // --- formatting -------------------------------------------------------------
-const ms = (v) => (v == null ? "—" : Number(v).toFixed(1));
-const clock = (t) => new Date(Number(t)).toLocaleTimeString();
+
 const fInt = (v) => (v == null ? "—" : Math.round(v).toLocaleString());
-const fPct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + '<span class="unit">%</span>');
-const fRps = (v) => (v == null ? "—" : Number(v).toFixed(2) + '<span class="unit">/s</span>');
-const fMs = (v) => (v == null ? "—" : Math.round(v) + '<span class="unit">ms</span>');
+const fPct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + "%");
+const fMs = (v) => (v == null ? "—" : Math.round(v).toLocaleString());
+const fRps = (v) => (v == null ? "—" : Number(v).toFixed(2));
+const fTime = (t) => new Date(Number(t)).toLocaleTimeString();
+const enc = encodeURIComponent;
 
-// Count-up animation for a KPI value (eased).
-function animateNumber(el, to, fmt) {
-  if (to == null) { el.dataset.v = 0; el.innerHTML = fmt(null); return; }
-  const from = Number(el.dataset.v || 0);
-  const start = performance.now(), dur = 500;
-  function step(now) {
-    const t = Math.min((now - start) / dur, 1);
-    const eased = 1 - Math.pow(1 - t, 3);
-    el.innerHTML = fmt(from + (to - from) * eased);
-    if (t < 1) requestAnimationFrame(step); else el.dataset.v = to;
-  }
-  requestAnimationFrame(step);
+// Compact axis label: "850 ms", "1.6 s".
+const fAxis = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
+
+// "5 min", "15 min", "60 min"
+const fWindow = (w) => `${w} min`;
+
+function fSpan(ms) {
+  const sec = Math.round(ms / 1000);
+  return sec < 90 ? `${sec} s` : `${Math.round(sec / 60)} min`;
 }
 
-// --- health -----------------------------------------------------------------
-async function loadHealth() {
-  const el = $("health");
-  try {
-    const h = await api("/health");
-    el.textContent = `redis · ${h.redis}`;
-    el.className = "health ok";
-  } catch {
-    el.textContent = "redis · unavailable";
-    el.className = "health down";
+// --- API --------------------------------------------------------------------
+
+async function api(path) {
+  const res = await fetch(path);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try { detail = (await res.json()).detail || detail; } catch { /* not JSON */ }
+    const err = new Error(typeof detail === "string" ? detail : `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
+  return res.json();
 }
 
-// --- versions ---------------------------------------------------------------
-async function loadVersions() {
+async function loadRegistry() {
   const models = await api("/models");
-  const selects = [$("version"), $("cmp-a"), $("cmp-b")];
-  selects.forEach((s) => (s.innerHTML = ""));
+  const lists = await Promise.all(
+    models.map((m) => api(`/models/${enc(m.model_id)}/versions`))
+  );
+  const versions = [];
+  models.forEach((m, i) => {
+    for (const v of lists[i]) versions.push({ ...v, model_name: m.name });
+  });
+  versions.sort((a, b) =>
+    a.model_id.localeCompare(b.model_id) || a.version_id.localeCompare(b.version_id));
+  registry = versions;
 
-  const flat = [];
-  for (const m of models) {
-    const versions = await api(`/models/${m.model_id}/versions`);
-    for (const s of selects) {
-      const group = document.createElement("optgroup");
-      group.label = `${m.name} (${m.model_id})`;
-      for (const v of versions) {
-        const opt = document.createElement("option");
-        opt.value = v.version_id;
-        opt.textContent = `${v.version_id} — ${v.version_label}` +
-          (v.status === "archived" ? " (archived)" : "");
-        group.appendChild(opt);
-      }
-      s.appendChild(group);
+  const key = versions.map((v) => `${v.version_id}:${v.version_label}:${v.status}`).join("|");
+  if (key !== registryKey) {      // rebuild selects only when versions change
+    registryKey = key;
+    fillVersionSelect($("i-version"), state.version);
+    fillVersionSelect($("a-version"), state.version);
+    fillVersionSelect($("cmp-b"), state.compareWith);
+  }
+}
+
+function fillVersionSelect(select, selected) {
+  const groups = new Map();
+  for (const v of registry) {
+    if (!groups.has(v.model_id)) {
+      groups.set(v.model_id, h("optgroup", { label: `${v.model_name} (${v.model_id})` }));
     }
-    versions.forEach((v) => flat.push(v.version_id));
+    groups.get(v.model_id).append(h("option", { value: v.version_id },
+      `${v.version_id} — ${v.version_label}${v.status === "archived" ? " (archived)" : ""}`));
   }
-  if (flat.length > 1) $("cmp-b").value = flat[1];
-  return flat;
+  select.replaceChildren(...groups.values());
+  if (selected) select.value = selected;
 }
 
-// --- metrics (KPIs + distribution bars) -------------------------------------
-async function loadMetrics() {
-  const version = $("version").value;
-  const window = $("window").value;
-  if (!version) return;
+const findVersion = (id) => registry.find((v) => v.version_id === id);
+const metricsOf = (id) => api(`/versions/${enc(id)}/metrics?window=${state.window}`);
+const eventsOf = (id) => api(`/versions/${enc(id)}/events?limit=${EVENTS_LIMIT}`);
+const windowStart = () => Date.now() - state.window * 60_000;
 
-  const m = await api(`/versions/${version}/metrics?window=${window}`);
+// --- routing ----------------------------------------------------------------
 
-  animateNumber($("m-requests"), m.request_count, fInt);
-  animateNumber($("m-throughput"), m.throughput_rps, fRps);
-  animateNumber($("m-p95"), m.p95_latency_ms, fMs);
+function parseHash() {
+  const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
+  const [view, version] = path.split("/");
+  const w = Number(new URLSearchParams(query).get("w"));
 
-  const er = $("m-errorrate");
-  animateNumber(er, m.error_rate, fPct);
-  er.classList.toggle("warn", m.error_rate >= 0.05);
-  er.classList.toggle("ok", m.error_rate < 0.05);
-
-  renderBars({
-    avg: m.average_latency_ms, p50: m.p50_latency_ms,
-    p95: m.p95_latency_ms, p99: m.p99_latency_ms,
-  });
-
-  $("updated").textContent = "updated " + new Date().toLocaleTimeString();
+  state.window = WINDOWS.includes(w) ? w : state.window;
+  state.view = view === "investigate" ? "investigate" : "overview";
+  const selected = state.view === "investigate"
+    ? version && decodeURIComponent(version)
+    : new URLSearchParams(query).get("v");
+  if (selected) state.version = selected;
 }
 
-function renderBars(values) {
-  const rows = [["avg", values.avg], ["p50", values.p50], ["p95", values.p95], ["p99", values.p99]];
-  const nums = rows.map((r) => r[1]).filter((v) => v != null);
-  const container = $("latency-bars");
-  if (nums.length === 0) { container.innerHTML = '<div class="empty">No events in this window.</div>'; return; }
-
-  const max = Math.max(...nums);
-  container.innerHTML = rows.map(([name, v]) => {
-    const width = v == null ? 0 : (v / max) * 100;
-    const accent = (name === "p95" || name === "p99") ? " accent" : "";
-    return `<div class="bar-row">
-      <span class="name">${name}</span>
-      <div class="bar-track"><div class="bar-fill${accent}" style="width:${width}%"></div></div>
-      <span class="num">${ms(v)}</span>
-    </div>`;
-  }).join("");
+function hashFor(view, version = state.version, w = state.window) {
+  if (view === "investigate") return `#/investigate${version ? `/${enc(version)}` : ""}?w=${w}`;
+  return `#/overview?w=${w}${version ? `&v=${enc(version)}` : ""}`;
 }
 
-// --- latency timeline chart (SVG, from recent events) -----------------------
-function drawTimeline(events) {
-  const svg = $("chart");
-  const W = 600, H = 190, L = 44, R = 12, T = 14, B = 26;
-  const pts = events.slice().reverse().map((e) => ({
-    t: Number(e.timestamp_ms), y: Number(e.latency_ms), err: e.status === "error",
-  }));
+// Select a version without leaving the current view (no hashchange event).
+function selectVersion(id) {
+  state.version = id;
+  history.replaceState(null, "", hashFor(state.view, id));
+  syncSelection();
+}
 
-  if (pts.length === 0) {
-    svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" class="axis">No recent events for this version</text>`;
-    return;
+// Show the selected version in every control that displays it.
+function syncSelection() {
+  const id = state.version;
+  if (id) { $("i-version").value = id; $("a-version").value = id; }
+  $("a-investigate").href = hashFor("investigate", id);
+  $("tab-investigate").href = hashFor("investigate", id);
+  $("tab-overview").href = hashFor("overview", id);
+  document.querySelector(".back").href = hashFor("overview", id);
+  for (const tr of $("versions-table").tBodies[0].rows) {
+    const on = tr.dataset.version === id;
+    tr.classList.toggle("selected", on);
+    tr.setAttribute("aria-selected", on);
+  }
+}
+
+// Keep the selection valid: if the selected version is gone (or none is
+// selected yet), fall back to the first registered version.
+function ensureSelection() {
+  if (registry.length && !findVersion(state.version)) {
+    state.version = registry[0].version_id;
+    history.replaceState(null, "", hashFor(state.view, state.version));
+  }
+}
+
+const navigate = (view, version) => { location.hash = hashFor(view, version); };
+
+function render() {
+  parseHash();
+
+  if (state.view === "investigate" && !state.version && registry.length) {
+    history.replaceState(null, "", hashFor("investigate", registry[0].version_id));
+    parseHash();
   }
 
-  const tMin = pts[0].t, tMax = pts[pts.length - 1].t, span = (tMax - tMin) || 1;
-  const yMax = Math.max(...pts.map((p) => p.y)) * 1.15 || 1;
-  const X = (t) => L + (t - tMin) / span * (W - L - R);
-  const Y = (v) => H - B - (v / yMax) * (H - T - B);
-
-  let grid = "";
-  [0, yMax / 2, yMax].forEach((tk) => {
-    const y = Y(tk);
-    grid += `<line class="grid" x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}"/>`;
-    grid += `<text class="axis" x="${L - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${Math.round(tk)}</text>`;
-  });
-
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.y).toFixed(1)}`).join(" ");
-  const area = `M${X(tMin).toFixed(1)},${H - B} ` +
-    pts.map((p) => `L${X(p.t).toFixed(1)},${Y(p.y).toFixed(1)}`).join(" ") +
-    ` L${X(tMax).toFixed(1)},${H - B} Z`;
-  const dots = pts.map((p) =>
-    `<circle class="pt${p.err ? " err" : ""}" cx="${X(p.t).toFixed(1)}" cy="${Y(p.y).toFixed(1)}" r="${p.err ? 3.5 : 2.4}"/>`
-  ).join("");
-  const xlab = `<text class="axis" x="${L}" y="${H - 8}">${clock(tMin)}</text>` +
-    `<text class="axis" x="${W - R}" y="${H - 8}" text-anchor="end">${clock(tMax)}</text>`;
-
-  svg.innerHTML =
-    `<defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-       <stop offset="0%" stop-color="#ff3b5c" stop-opacity="0.35"/>
-       <stop offset="100%" stop-color="#ff3b5c" stop-opacity="0"/>
-     </linearGradient></defs>
-     ${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>${dots}${xlab}`;
-}
-
-// --- recent events + timeline share one fetch -------------------------------
-async function loadActivity() {
-  const version = $("version").value;
-  if (!version) return;
-  const events = await api(`/versions/${version}/events?limit=100`);
-  drawTimeline(events);
-  fillEvents(events.slice(0, 15));
-}
-
-function fillEvents(events) {
-  const body = $("events").querySelector("tbody");
-  if (events.length === 0) {
-    body.innerHTML = '<tr><td colspan="5" class="empty">No recent events.</td></tr>';
-    return;
+  $("view-overview").hidden = state.view !== "overview";
+  $("view-investigate").hidden = state.view !== "investigate";
+  $("tab-overview").classList.toggle("active", state.view === "overview");
+  $("tab-investigate").classList.toggle("active", state.view === "investigate");
+  for (const b of $("window").querySelectorAll("button")) {
+    b.classList.toggle("active", Number(b.dataset.window) === state.window);
+    b.setAttribute("aria-pressed", Number(b.dataset.window) === state.window);
   }
-  body.innerHTML = events.map((e) => `<tr>
-    <td>${e.request_id}</td>
-    <td>${clock(e.timestamp_ms)}</td>
-    <td>${ms(e.latency_ms)}</td>
-    <td class="status-${e.status}">${e.status}</td>
-    <td>${e.error_type || ""}</td>
-  </tr>`).join("");
+  syncSelection();
+
+  refresh();
 }
 
-// --- compare ----------------------------------------------------------------
-async function runCompare() {
-  const a = $("cmp-a").value, b = $("cmp-b").value, window = $("window").value;
-  if (!a || !b) return;
-  const data = await api(`/compare?version_a=${a}&version_b=${b}&window=${window}`);
-  const A = data.version_a, B = data.version_b;
+// --- refresh loop -----------------------------------------------------------
 
-  const score = (m) => [m.error_rate ?? 1, m.p95_latency_ms ?? Infinity];
-  const [sa, sb] = [score(A.metrics), score(B.metrics)];
-  const aBetter = sa[0] < sb[0] || (sa[0] === sb[0] && sa[1] < sb[1]);
-  $("compare").innerHTML = column(A, aBetter) + column(B, !aBetter);
-}
-
-function column(side, better) {
-  const m = side.metrics;
-  const row = (label, value) => `<div class="row"><span>${label}</span><span>${value}</span></div>`;
-  const pct = (v) => (v == null ? "—" : (v * 100).toFixed(1) + "%");
-  return `<div class="compare-col${better ? " better" : ""}">
-    <h3>${side.id}</h3>
-    ${row("Requests", m.request_count)}
-    ${row("Error rate", pct(m.error_rate))}
-    ${row("Throughput", (m.throughput_rps ?? 0).toFixed(2) + " /s")}
-    ${row("Avg latency", ms(m.average_latency_ms))}
-    ${row("p50", ms(m.p50_latency_ms))}
-    ${row("p95", ms(m.p95_latency_ms))}
-    ${row("p99", ms(m.p99_latency_ms))}
-  </div>`;
-}
-
-// --- error search -----------------------------------------------------------
-async function searchErrors() {
-  const kw = $("kw").value.trim();
-  const body = $("errors").querySelector("tbody");
-  if (!kw) { body.innerHTML = '<tr><td colspan="4" class="empty">Enter a keyword.</td></tr>'; return; }
+async function refresh() {
+  if (busy) { pending = true; return; }   // never overlap requests
+  busy = true;
+  const status = $("status");
   try {
-    const hits = await api(`/errors?keyword=${encodeURIComponent(kw)}&limit=15`);
-    if (hits.length === 0) { body.innerHTML = '<tr><td colspan="4" class="empty">No matches.</td></tr>'; return; }
-    body.innerHTML = hits.map((e) => `<tr>
-      <td>${e.request_id}</td><td>${e.version_id}</td>
-      <td>${e.error_type || ""}</td><td>${e.error_message || ""}</td>
-    </tr>`).join("");
-  } catch {
-    body.innerHTML = '<tr><td colspan="4" class="empty">Keyword must be a single word.</td></tr>';
+    if (state.view === "overview" || !registry.length) await loadRegistry();
+    if (state.view === "overview") await refreshOverview();
+    else await refreshInvestigate();
+    lastRefreshAt = Date.now();
+    status.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    status.classList.remove("error");
+  } catch (e) {
+    console.error(e);
+    let msg = "Update failed";
+    try { await api("/health"); } catch { msg = "API or Redis unavailable"; }
+    status.textContent = `${msg} — showing last data`;
+    status.classList.add("error");
+  } finally {
+    busy = false;
+    if (pending) { pending = false; refresh(); }
   }
 }
 
-// --- wiring + live refresh --------------------------------------------------
 let timer = null;
-
 function setLive(on) {
-  if (timer) { clearInterval(timer); timer = null; }
-  $("livedot").classList.toggle("live", on);
-  if (on) timer = setInterval(refreshAll, 5000);
+  clearInterval(timer);
+  timer = on ? setInterval(() => {
+    if (!document.hidden && Date.now() - lastRefreshAt >= REFRESH_MS - 500) refresh();
+  }, REFRESH_MS) : null;
 }
 
-async function refreshAll() {
-  await Promise.all([loadMetrics(), loadActivity()]);
+// --- overview ---------------------------------------------------------------
+
+async function refreshOverview() {
+  ensureSelection();
+  const w = state.window, selected = state.version;
+  // One events request for the charted version, however many versions exist.
+  const [metrics, events] = await Promise.all([
+    Promise.all(registry.map((v) => metricsOf(v.version_id))),
+    selected ? eventsOf(selected) : null,
+  ]);
+  if (state.view !== "overview" || w !== state.window) return;  // stale
+
+  const rows = registry.map((v, i) => ({ ...v, ...metrics[i] }));
+
+  // Totals from counts and latency sums, never from averaged averages.
+  let requests = 0, errors = 0, latencySum = 0;
+  for (const r of rows) {
+    requests += r.request_count;
+    errors += r.error_count;
+    if (r.average_latency_ms != null) latencySum += r.average_latency_ms * r.request_count;
+  }
+  withUnit($("o-requests"), fInt(requests));
+  $("o-throughput").textContent = `${fRps(requests / (w * 60))} req/s · last ${fWindow(w)}`;
+  withUnit($("o-errorrate"), requests ? fPct(errors / requests) : "—");
+  withUnit($("o-errors"), fInt(errors));
+  withUnit($("o-latency"), requests ? fMs(latencySum / requests) : "—", "ms");
+
+  lastRows = rows;
+  renderVersionTable([...rows]);
+  if (selected === state.version) renderActivity(events);
 }
 
-async function init() {
-  await loadHealth();
+// Chart another version right away, without a full refresh.
+async function loadActivity() {
+  const id = state.version, w = state.window;
+  $("activity-caption").textContent = "Loading…";
   try {
-    const versions = await loadVersions();
-    if (versions.length) { await refreshAll(); await runCompare(); }
-  } catch (e) { console.error(e); }
+    const events = await eventsOf(id);
+    if (id === state.version && w === state.window &&
+        state.view === "overview") renderActivity(events);
+  } catch (e) {
+    console.error(e);
+    $("activity").replaceChildren(h("p", { class: "empty" }, `Could not load events for ${id}.`));
+  }
+}
 
-  $("version").addEventListener("change", refreshAll);
-  $("window").addEventListener("change", () => { loadMetrics(); runCompare(); });
-  $("refresh").addEventListener("click", refreshAll);
-  $("autorefresh").addEventListener("change", (e) => setLive(e.target.checked));
+// One colour per model, in a fixed order (validated categorical palette,
+// dark-mode steps, without the blue and red that the latency chart uses for
+// successful and failed requests). Assigned by model ID order, never by table
+// position, so sorting never repaints a model. Further models share a grey.
+const MODEL_COLORS = ["#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef"];
+
+function modelColor(modelId) {
+  const ids = [...new Set(registry.map((v) => v.model_id))].sort();
+  return MODEL_COLORS[ids.indexOf(modelId)] || "#7d8590";
+}
+
+function renderVersionTable(rows) {
+  const { key, asc } = state.sort;
+  const val = (r) => (key === "error_rate" && !r.request_count ? null : r[key]);
+
+  // Rows stay grouped by model; the chosen column sorts within each group
+  // (sorting by Model only reverses the group order).
+  const models = [...new Set(rows.map((r) => r.model_id))].sort();
+  if (key === "model_id" && !asc) models.reverse();
+  const group = (r) => models.indexOf(r.model_id);
+
+  rows.sort((a, b) => {
+    if (group(a) !== group(b)) return group(a) - group(b);
+    if (key === "model_id") return a.version_id.localeCompare(b.version_id);
+    const x = val(a), y = val(b);
+    if (x == null && y == null) return a.version_id.localeCompare(b.version_id);
+    if (x == null) return 1;                 // empty values always last
+    if (y == null) return -1;
+    const c = typeof x === "string" ? x.localeCompare(y) : x - y;
+    return (asc ? c : -c) || a.version_id.localeCompare(b.version_id);
+  });
+
+  for (const th of $("versions-table").querySelectorAll("th")) {
+    th.classList.toggle("sorted", th.dataset.sort === key);
+    th.classList.toggle("asc", th.dataset.sort === key && asc);
+  }
+
+  const body = $("versions-table").tBodies[0];
+  if (!rows.length) {
+    body.replaceChildren(h("tr", {}, h("td", { colspan: 6, class: "empty" },
+      "No versions registered. Run python -m scripts.init_db.")));
+    return;
+  }
+  body.replaceChildren(...rows.map((r, i) => {
+    const pick = () => { if (r.version_id !== state.version) { selectVersion(r.version_id); loadActivity(); } };
+    const groupStart = i > 0 && rows[i - 1].model_id !== r.model_id;
+    return h("tr", {
+      class: `clickable${groupStart ? " group-start" : ""}`, tabindex: 0, "data-version": r.version_id,
+      style: `--model: ${modelColor(r.model_id)}`,   // palette value, not API data
+      title: `Show ${r.version_id} in Recent activity`,
+      onclick: pick, onkeydown: (e) => { if (e.key === "Enter") pick(); },
+    },
+      h("td", { class: "model-cell" }, h("span", { class: "model-dot", "aria-hidden": "true" }),
+        r.model_name, h("span", { class: "label-muted" }, r.model_id)),
+      h("td", {},
+        h("span", { class: "version-id" }, r.version_id),
+        h("span", { class: "label-muted" }, r.version_label),
+        r.status === "archived" ? h("span", { class: "tag" }, "archived") : null),
+      h("td", { class: "num" }, fInt(r.request_count)),
+      h("td", { class: "num" }, r.request_count ? fPct(r.error_rate) : "—",
+        r.request_count ? h("span", { class: "sub-num" }, ` (${fInt(r.error_count)})`) : null),
+      h("td", { class: "num" }, fMs(r.average_latency_ms), r.average_latency_ms != null ? " ms" : ""),
+      h("td", { class: "num" }, fMs(r.p95_latency_ms), r.p95_latency_ms != null ? " ms" : ""),
+    );
+  }));
+  syncSelection();
+}
+
+// --- recent activity: latency of the selected version's latest events ------
+
+// One chart for the selected version, whatever the number of versions. It
+// shows the latest events (at most EVENTS_LIMIT) that fall inside the window,
+// and the caption states the span they actually cover, which can be much
+// shorter than the window when traffic is high.
+function renderActivity(events) {
+  lastEvents = events;
+  const container = $("activity");
+  const caption = $("activity-caption");
+  const v = findVersion(state.version);
+
+  if (!v || !events) {
+    caption.textContent = "";
+    container.replaceChildren(h("p", { class: "empty" },
+      "No versions registered. Run python -m scripts.init_db."));
+    return;
+  }
+  const since = windowStart();
+  const recent = events.filter((e) => e.timestamp_ms >= since);
+  if (!recent.length) {
+    caption.textContent = "";
+    container.replaceChildren(h("p", { class: "empty" },
+      `No requests for ${v.version_id} in the last ${fWindow(state.window)}. ` +
+      "Start a replay: python -m scripts.ingest_events"));
+    return;
+  }
+
+  const now = Date.now();
+  const tMin = Math.min(...recent.map((e) => e.timestamp_ms));
+  const failed = recent.filter((e) => e.status === "error").length;
+  caption.textContent =
+    `latest ${recent.length} events (max ${EVENTS_LIMIT}) · ${failed} failed · ` +
+    `covers the last ${fSpan(now - tMin)} of the ${fWindow(state.window)} window`;
+  container.replaceChildren(latencyChart(recent, {
+    tMin, tMax: now,
+    yMax: Math.max(...recent.map((e) => e.latency_ms)),
+    width: container.clientWidth || 1200, height: 260,
+  }));
+}
+
+// Round time ticks: the smallest "nice" interval giving at most maxTicks,
+// aligned to the local clock (so labels read 12:00, 12:15, ...).
+function timeTicks(t0, t1, maxTicks) {
+  const MIN = 60_000, HOUR = 60 * MIN;
+  const intervals = [10_000, 15_000, 30_000, MIN, 2 * MIN, 5 * MIN, 10 * MIN, 15 * MIN,
+    30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, 24 * HOUR];
+  const every = intervals.find((i) => (t1 - t0) / i <= maxTicks) || 24 * HOUR;
+  const offset = new Date(t0).getTimezoneOffset() * MIN;   // local alignment
+  const ticks = [];
+  for (let t = Math.ceil((t0 - offset) / every) * every + offset; t <= t1; t += every) {
+    const d = new Date(t);
+    const label = every >= 24 * HOUR
+      ? d.toLocaleDateString([], { weekday: "short", day: "numeric" })
+      : every < MIN
+        ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    ticks.push({ t, label: every >= 6 * HOUR && d.getHours() === 0 && every < 24 * HOUR
+      ? d.toLocaleDateString([], { weekday: "short", day: "numeric" }) : label });
+  }
+  return ticks;
+}
+
+// --- latency chart (one series: latency per request, failures marked) ------
+
+// A round axis step (1, 2 or 5 × 10^n) close to the given raw step.
+function niceStep(raw) {
+  const p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * p).find((x) => x >= raw);
+}
+
+function latencyChart(events, { tMin, tMax, yMax, width, height }) {
+  const L = 46, R = 10, T = 10, B = 18;
+  const span = Math.max(tMax - tMin, 1);
+  const step = niceStep((yMax || 1) / 3);
+  const top = Math.ceil(((yMax || 1) * 1.05) / step) * step;
+  const X = (t) => L + ((t - tMin) / span) * (width - L - R);
+  const Y = (v) => height - B - (v / top) * (height - T - B);
+
+  const chart = s("svg", {
+    class: "chart", viewBox: `0 0 ${width} ${height}`, role: "img",
+    "aria-label": `Latency of ${events.length} recent requests`,
+  });
+
+  for (let tick = 0; tick <= top + step / 2; tick += step) {
+    chart.append(
+      s("line", { class: "grid", x1: L, x2: width - R, y1: Y(tick), y2: Y(tick) }),
+      s("text", { class: "axis", x: L - 5, y: Y(tick) + 3, "text-anchor": "end" },
+        fAxis(tick)));
+  }
+  for (const { t, label } of timeTicks(tMin, tMax, Math.floor(width / 110))) {
+    chart.append(s("text", { class: "axis", x: X(t), y: height - 4, "text-anchor": "middle" }, label));
+  }
+
+  if (!events.length) {
+    chart.append(s("text", { class: "axis", x: (L + width) / 2, y: height / 2, "text-anchor": "middle" },
+      "no events in this window"));
+    return chart;
+  }
+
+  // Successes first, failures on top. Each mark has a larger hover target.
+  const sorted = [...events].sort((a, b) => (a.status === "error") - (b.status === "error"));
+  for (const e of sorted) {
+    const x = X(e.timestamp_ms), y = Y(e.latency_ms);
+    const mark = e.status === "error"
+      ? s("path", { class: "err-mark", d: `M${x - 3},${y - 3}L${x + 3},${y + 3}M${x + 3},${y - 3}L${x - 3},${y + 3}` })
+      : s("circle", { class: "pt", cx: x, cy: y, r: 2 });
+    const tip = `${fTime(e.timestamp_ms)} · ${fMs(e.latency_ms)} ms · ${e.status}` +
+      (e.error_type ? ` (${e.error_type})` : "") + `\n${e.request_id}`;
+    chart.append(mark, s("circle", { class: "hit", cx: x, cy: y, r: 6 }, s("title", {}, tip)));
+  }
+  return chart;
+}
+
+// --- investigate ------------------------------------------------------------
+
+async function refreshInvestigate() {
+  if (!state.version && registry.length) selectVersion(registry[0].version_id);
+  const vid = state.version, w = state.window;
+  const v = findVersion(vid);
+
+  if (v && vid !== lastInvestigated) {
+    // New version: suggest a sibling of the same model for comparison.
+    lastInvestigated = vid;
+    const sibling = registry.find((x) => x.model_id === v.model_id && x.version_id !== vid);
+    if (sibling && !state.compareWith) $("cmp-b").value = sibling.version_id;
+    if (state.compareWith === vid) state.compareWith = null;
+    if (!state.compareWith) {
+      $("compare").replaceChildren(h("p", { class: "empty" }, "Pick a version to compare with."));
+    }
+  }
+  const other = state.compareWith;
+
+  if (!v) {
+    $("i-meta").textContent = vid ? `Version ${vid} not found` : "No versions registered";
+    return;
+  }
+  $("i-meta").replaceChildren(
+    `${v.model_name} (${v.model_id}) · label ${v.version_label}`,
+    v.status === "archived" ? h("span", { class: "tag" }, "archived") : "");
+
+  const [m, events, cmp] = await Promise.all([
+    metricsOf(vid),
+    eventsOf(vid),
+    other && other !== vid
+      ? api(`/compare?version_a=${enc(vid)}&version_b=${enc(other)}&window=${w}`)
+      : null,
+  ]);
+  if (state.view !== "investigate" || vid !== state.version || w !== state.window) return;
+
+  withUnit($("i-requests"), fInt(m.request_count));
+  $("i-throughput").textContent = `${fRps(m.throughput_rps)} req/s · last ${fWindow(w)}`;
+  withUnit($("i-errors"), fInt(m.error_count));
+  $("i-errorrate").textContent = m.request_count ? `${fPct(m.error_rate)} error rate` : "no requests";
+  const stats = [m.average_latency_ms, m.p50_latency_ms, m.p95_latency_ms, m.p99_latency_ms];
+  $("i-latency").querySelectorAll("b").forEach((b, i) => withUnit(b, fMs(stats[i]), "ms"));
+  $("i-latency-note").textContent = "p50 / p95 / p99 estimated by Redis from per-minute t-digests";
+
+  const since = windowStart();
+  const recent = events.filter((e) => e.timestamp_ms >= since);
+  const now = Date.now();
+  $("i-events-caption").textContent = recent.length
+    ? `latest ${recent.length} (max ${EVENTS_LIMIT}) · last ${fSpan(now - Math.min(...recent.map((e) => e.timestamp_ms)))}`
+    : "";
+  $("i-chart").replaceChildren(latencyChart(recent, {
+    tMin: recent.length ? Math.min(...recent.map((e) => e.timestamp_ms)) : since,
+    tMax: now,
+    yMax: recent.length ? Math.max(...recent.map((e) => e.latency_ms)) : 1,
+    width: $("i-chart").clientWidth || 560, height: 140,
+  }));
+  renderEventRows(recent.slice(0, 25));
+
+  if (cmp) renderCompare(cmp);
+}
+
+function renderEventRows(events) {
+  const body = $("i-events").tBodies[0];
+  if (!events.length) {
+    body.replaceChildren(h("tr", {}, h("td", { colspan: 5, class: "empty" },
+      `No events for this version in the last ${fWindow(state.window)}.`)));
+    return;
+  }
+  body.replaceChildren(...events.map((e) => h("tr", {},
+    h("td", { class: "mono" }, fTime(e.timestamp_ms)),
+    h("td", { class: "mono" }, e.request_id),
+    h("td", { class: "num" }, `${fMs(e.latency_ms)} ms`),
+    h("td", { class: `status-${e.status === "error" ? "error" : "success"}` }, e.status),
+    h("td", { class: "msg", title: e.error_message || "" }, e.error_type || ""),
+  )));
+}
+
+function renderCompare(data) {
+  const a = data.version_a, b = data.version_b;
+  const A = a.metrics, B = b.metrics;
+  const rows = [
+    ["Requests", fInt(A.request_count), fInt(B.request_count)],
+    ["Errors", fInt(A.error_count), fInt(B.error_count)],
+    ["Error rate", A.request_count ? fPct(A.error_rate) : "—", B.request_count ? fPct(B.error_rate) : "—"],
+    ["Avg latency (ms)", fMs(A.average_latency_ms), fMs(B.average_latency_ms)],
+    ["p50 latency (ms)", fMs(A.p50_latency_ms), fMs(B.p50_latency_ms)],
+    ["p95 latency (ms)", fMs(A.p95_latency_ms), fMs(B.p95_latency_ms)],
+    ["p99 latency (ms)", fMs(A.p99_latency_ms), fMs(B.p99_latency_ms)],
+  ];
+
+  // Point out comparisons that the request volumes cannot support.
+  const lo = Math.min(A.request_count, B.request_count);
+  const hi = Math.max(A.request_count, B.request_count);
+  let note = null;
+  if (lo === 0) note = "One version has no requests in this window; nothing to compare.";
+  else if (lo < 30) note = `Only ${lo} requests on one side; rates and percentiles are unreliable.`;
+  else if (hi / lo >= 3) note = `Request volumes differ a lot (${fInt(lo)} vs ${fInt(hi)}); compare rates, not counts.`;
+
+  $("compare").replaceChildren(
+    h("table", { class: "data" },
+      h("thead", {}, h("tr", {}, h("th", {}, ""),
+        h("th", { class: "num" }, a.id), h("th", { class: "num" }, b.id))),
+      h("tbody", {}, ...rows.map(([label, x, y]) => h("tr", {},
+        h("td", {}, label), h("td", { class: "num" }, x), h("td", { class: "num" }, y))))),
+    note ? h("p", { class: "note" }, note) : null);
+}
+
+async function runCompare() {
+  const other = $("cmp-b").value;
+  if (!other) return;
+  if (other === state.version) {
+    $("compare").replaceChildren(h("p", { class: "empty" }, "Choose a different version."));
+    return;
+  }
+  state.compareWith = other;
+  $("compare").replaceChildren(h("p", { class: "empty" }, "Loading…"));
+  refresh();
+}
+
+// Error search runs on demand only, so refreshes do not replace the results.
+async function searchErrors(event) {
+  event.preventDefault();
+  const kw = $("kw").value.trim();
+  const body = $("errors").tBodies[0];
+  const show = (text) => body.replaceChildren(h("tr", {}, h("td", { colspan: 4, class: "empty" }, text)));
+  if (!kw) return show("Enter a keyword.");
+
+  const params = new URLSearchParams({
+    keyword: kw, limit: 50, start_ms: windowStart(), end_ms: Date.now(),
+  });
+  if ($("kw-scope").checked && state.version) params.set("version_id", state.version);
+  show("Searching…");
+  try {
+    const hits = await api(`/errors?${params}`);
+    if (!hits.length) return show(`No error messages matching "${kw}" in the last ${fWindow(state.window)}.`);
+    body.replaceChildren(...hits.map((e) => h("tr", {},
+      h("td", { class: "mono" }, fTime(e.timestamp_ms)),
+      h("td", { class: "mono" }, e.request_id),
+      h("td", { class: "mono" }, e.version_id),
+      h("td", { class: "msg" }, e.error_message || e.error_type || ""),
+    )));
+  } catch (e) {
+    show(e.status === 422 ? `Invalid search: ${e.message}` : `Search failed: ${e.message}`);
+  }
+}
+
+// --- wiring -----------------------------------------------------------------
+
+function init() {
+  for (const b of $("window").querySelectorAll("button")) {
+    b.addEventListener("click", () => {
+      location.hash = hashFor(state.view, state.version, Number(b.dataset.window));
+    });
+  }
+  for (const th of $("versions-table").querySelectorAll("th[data-sort]")) {
+    th.addEventListener("click", () => {
+      const key = th.dataset.sort;
+      state.sort = state.sort.key === key
+        ? { key, asc: !state.sort.asc }
+        : { key, asc: key === "model_id" || key === "version_id" };
+      renderVersionTable([...lastRows]);
+    });
+  }
+  $("i-version").addEventListener("change", (e) => navigate("investigate", e.target.value));
+  $("a-version").addEventListener("change", (e) => { selectVersion(e.target.value); loadActivity(); });
   $("cmp-run").addEventListener("click", runCompare);
-  $("kw-run").addEventListener("click", searchErrors);
-  $("kw").addEventListener("keydown", (e) => { if (e.key === "Enter") searchErrors(); });
+  $("search-form").addEventListener("submit", searchErrors);
+  $("live").addEventListener("change", (e) => setLive(e.target.checked));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  window.addEventListener("hashchange", render);
+  // Charts are drawn at their real pixel width, so redraw on resize.
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (state.view === "overview" && lastEvents) renderActivity(lastEvents); }, 150);
+  });
+
+  if (!location.hash) history.replaceState(null, "", hashFor("overview"));
+  setLive($("live").checked);
+  render();
 }
 
 init();

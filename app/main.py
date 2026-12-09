@@ -38,6 +38,12 @@ async def lifespan(app: FastAPI):
         store.ensure_search_index()
     except redis.RedisError as exc:
         logging.warning("Could not ensure the search index: %s", exc)
+
+    # Metrics are computed by Redis Functions; loading them is idempotent.
+    try:
+        store.ensure_functions()
+    except redis.RedisError as exc:
+        logging.warning("Could not load the Redis Functions: %s", exc)
     yield
 
 

@@ -1,5 +1,6 @@
 
 import re
+from pathlib import Path
 
 import redis
 from redis.commands.search.query import Query
@@ -29,35 +30,47 @@ MAX_CLOCK_SKEW_MS = 60_000 # 1 minute
 
 
 
-# Latency percentiles exposed by Q9/Q10, as (output field, quantile) pairs.
-LATENCY_PERCENTILES = (
-    ("p50_latency_ms", 0.50),
-    ("p95_latency_ms", 0.95),
-    ("p99_latency_ms", 0.99),
-)
+# Per-minute latency t-digests (latency:<version_id>:<minute_ms>) feed the
+# percentiles. A digest takes ~10 KB whatever it holds (vs ~70 bytes for a
+# counter Hash), so it is kept as long as the raw events (24 hours), the
+# horizon percentiles had when they were computed from raw events, rather
+# than the 7 days of the counter buckets.
+DIGEST_RETENTION_S = RAW_RETENTION_S
 
+# Redis Functions library computing the window metrics server-side.
+FUNCTIONS_PATH = Path(__file__).with_name("redis_functions.lua")
 
-def _percentile(values: list[float], q: float) -> float:
-    """Exact percentile of a sorted list, linear interpolation (R-7).
-
-    This is the method used by NumPy's default ``percentile`` and by
-    common monitoring tools: the rank ``(n - 1) * q`` is interpolated
-    between its two neighbouring samples. ``values`` must be sorted
-    ascending and non-empty.
-    """
-    n = len(values)
-    if n == 1:
-        return values[0]
-
-    rank = (n - 1) * q
-    low = int(rank)
-    high = min(low + 1, n - 1)
-    return values[low] + (values[high] - values[low]) * (rank - low)
+# Fields returned by get_metrics, with their value when there is no data.
+METRIC_DEFAULTS = {
+    "request_count": 0,
+    "error_count": 0,
+    "error_rate": 0.0,
+    "average_latency_ms": None,
+    "throughput_rps": 0.0,
+    "p50_latency_ms": None,
+    "p95_latency_ms": None,
+    "p99_latency_ms": None,
+}
 
 
 class RedisEventStore:
     def __init__(self, client: redis.Redis):
         self.client = client
+        self._functions_loaded = False
+
+    def ensure_functions(self) -> None:
+        """Load (or replace) the metrics library in Redis. Idempotent."""
+        self.client.execute_command(
+            "FUNCTION", "LOAD", "REPLACE", FUNCTIONS_PATH.read_text()
+        )
+        self._functions_loaded = True
+
+    def _require_functions(self) -> None:
+        # Loaded once per store, before the first command that calls them:
+        # a missing function inside MULTI would fail only at EXEC, after the
+        # other queued writes were already applied.
+        if not self._functions_loaded:
+            self.ensure_functions()
 
     def ingest_event(self, event: InferenceEvent) -> bool:
         event_key = f"event:{event.request_id}"
@@ -85,6 +98,9 @@ class RedisEventStore:
         # Group metrics by the event's own minute (UTC), per the design.
         minute_ms = (event.timestamp_ms // MINUTE_MS) * MINUTE_MS # round down to the minute (18:24:05.123 -> 18:24:00.000)
         metrics_key = f"metrics:{event.version_id}:{minute_ms}"
+        digest_key = f"latency:{event.version_id}:{minute_ms}"
+
+        self._require_functions()
 
         with self.client.pipeline() as pipe:
             while True:
@@ -157,6 +173,13 @@ class RedisEventStore:
                     pipe.expireat(
                         metrics_key,
                         minute_ms // 1000 + METRICS_RETENTION_S + 60,
+                    )
+
+                    # Add the latency to the minute's t-digest (percentiles).
+                    pipe.execute_command(
+                        "FCALL", "record_latency", 1, digest_key,
+                        event.latency_ms,
+                        minute_ms // 1000 + DIGEST_RETENTION_S + 60,
                     )
 
 
@@ -376,60 +399,19 @@ class RedisEventStore:
         ]
 
     
-    def _latency_percentiles(
-        self,
-        version_id: str,
-        current_minute_ms: int,
-        window_minutes: int,
-        count: int,
-    ) -> dict:
-        """Latency percentiles for a version over the metric window.
-
-        Percentiles are non-additive, so (unlike the count/error/latency
-        sums kept in the per-minute buckets) they cannot be derived from
-        the maintained aggregates. They are computed on demand from the
-        raw event latencies in the Search index, over exactly the minutes
-        the bucket window covers, so the sample matches ``count``.
-        """
-        labels = [name for name, _ in LATENCY_PERCENTILES]
-
-        if count <= 0:
-            return {name: None for name in labels}
-
-        start_ms = current_minute_ms - (window_minutes - 1) * MINUTE_MS
-        end_ms = current_minute_ms + MINUTE_MS - 1
-
-        safe_version = re.sub(r"([^A-Za-z0-9_])", r"\\\1", version_id)
-
-        query = (
-            Query(
-                f"@version_id:{{{safe_version}}} "
-                f"@timestamp_ms:[{start_ms} {end_ms}]"
-            )
-            .return_fields("latency_ms")
-            .paging(0, count)
-            .dialect(2)
-        )
-
-        results = self.client.ft("idx:events").search(query)
-        values = sorted(float(doc.latency_ms) for doc in results.docs)
-
-        if not values:
-            return {name: None for name in labels}
-
-        return {
-            name: _percentile(values, q)
-            for name, q in LATENCY_PERCENTILES
-        }
-
     def get_metrics(
         self,
         version_id: str,
         window_minutes: int = 5,
         end_ms: int | None = None,
     ) -> dict:
+        """All monitoring metrics of a version over the last N minutes.
 
-
+        Computed entirely inside Redis by the ``window_metrics`` function
+        (app/redis_functions.lua): it checks the version, sums the
+        per-minute counter Hashes, merges the per-minute latency t-digests
+        and returns the finished metrics. Python only converts types.
+        """
         if window_minutes not in (5, 15, 60):
             raise ValueError("Invalid monitoring window")
 
@@ -437,41 +419,37 @@ class RedisEventStore:
             end_ms = truncate_ms(now_ms())
 
         current_minute = (end_ms // MINUTE_MS) * MINUTE_MS
-
-        # Get the keys for the current and previous minutes.
-        keys = [
-            f"metrics:{version_id}:{current_minute - i * MINUTE_MS}"
-            for i in range(window_minutes)
+        minutes = [
+            current_minute - i * MINUTE_MS for i in range(window_minutes)
         ]
 
-        # Check the version and read all metric buckets in one
-        # transaction, so an unknown version is not reported as idle.
-        with self.client.pipeline() as pipe:
-            pipe.exists(f"version:{version_id}")
-            for key in keys:
-                pipe.hgetall(key)
-            version_exists, *buckets = pipe.execute()
-
-        if not version_exists:
-            raise ValueError("Version does not exist")
-
-        total = sum(int(b.get("total", 0)) for b in buckets)
-        errors = sum(int(b.get("errors", 0)) for b in buckets)
-        latency_sum = sum(
-            float(b.get("latency_sum_ms", 0))
-            for b in buckets
+        keys = (
+            [f"version:{version_id}"]
+            + [f"metrics:{version_id}:{m}" for m in minutes]
+            + [f"latency:{version_id}:{m}" for m in minutes]
+            + [f"latency-merge:{version_id}"]
         )
 
-        return {
-            "request_count": total,
-            "error_count": errors,
-            "error_rate": errors / total if total else 0.0,
-            "average_latency_ms": latency_sum / total if total else None,
-            "throughput_rps": total / (window_minutes * 60),
-            **self._latency_percentiles(
-                version_id, current_minute, window_minutes, total
-            ),
-        }
+        self._require_functions()
+
+        reply = self.client.execute_command(
+            "FCALL", "window_metrics", len(keys), *keys,
+            window_minutes, window_minutes * 60,
+        )
+
+        if reply is None:
+            raise ValueError("Version does not exist")
+
+        values = dict(zip(reply[::2], reply[1::2]))
+        metrics = dict(METRIC_DEFAULTS)
+
+        for name, value in values.items():
+            metrics[name] = (
+                int(value) if name in ("request_count", "error_count")
+                else float(value)
+            )
+
+        return metrics
 
     
     

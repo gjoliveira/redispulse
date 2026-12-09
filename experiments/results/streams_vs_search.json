@@ -1,66 +1,197 @@
 {
   "benchmark": "streams_vs_search",
-  "description": "Read the latest K events of a version: Stream vs Search",
+  "description": "Read the newest K=10 events: Stream vs Search",
   "k": 10,
+  "protocol": {
+    "trials": 10,
+    "reps_per_trial": 100,
+    "warmup": 10,
+    "bootstrap_resamples": 10000,
+    "method_order": "shuffled per trial",
+    "statistic": "median of trial medians, 95% percentile-bootstrap CI; exact two-sided Mann-Whitney U on trial medians"
+  },
   "env": {
-    "timestamp": "2026-12-02T00:03:37+00:00",
-    "redis_version": "8.12.0",
-    "python_version": "3.13.18",
-    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
-    "reps": 200,
-    "warmup": 20
+    "timestamp": "2026-12-09T12:53:17+00:00",
+    "redis_version": "8.10.3",
+    "python_version": "3.13.7",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "reps": 100,
+    "warmup": 10
   },
   "rows": [
     {
       "n": 1000,
-      "stream": {
-        "median_us": 591.4,
-        "p95_us": 841.8,
-        "mean_us": 630.4,
-        "min_us": 470.2
+      "summary": {
+        "stream": {
+          "median_us": 592.2,
+          "ci95_us": [
+            582.6,
+            604.6
+          ],
+          "trials_us": [
+            609.3,
+            585.7,
+            620.1,
+            585.0,
+            589.3,
+            579.6,
+            577.8,
+            603.2,
+            595.1,
+            599.9
+          ]
+        },
+        "search": {
+          "median_us": 1390.0,
+          "ci95_us": [
+            1379.6,
+            1410.3
+          ],
+          "trials_us": [
+            1430.3,
+            1410.3,
+            1407.0,
+            1379.6,
+            1412.2,
+            1385.2,
+            1380.6,
+            1378.7,
+            1394.9,
+            1366.5
+          ]
+        }
       },
-      "search": {
-        "median_us": 1374.1,
-        "p95_us": 2181.0,
-        "mean_us": 1517.4,
-        "min_us": 1155.2
+      "search_vs_stream": {
+        "ratio": 2.347,
+        "ratio_ci95": [
+          2.293,
+          2.405
+        ],
+        "U": 100.0,
+        "max_U": 100,
+        "p_value": 1.082508822446903e-05
       },
-      "stream_kib": 97.8,
-      "index_inverted_mb": 0.027
+      "memory": {
+        "stream_bytes": 94440,
+        "event_hashes_bytes": 218968,
+        "search_index_bytes": 204906
+      }
     },
     {
       "n": 10000,
-      "stream": {
-        "median_us": 580.1,
-        "p95_us": 1027.9,
-        "mean_us": 671.8,
-        "min_us": 497.1
+      "summary": {
+        "stream": {
+          "median_us": 594.4,
+          "ci95_us": [
+            584.3,
+            730.2
+          ],
+          "trials_us": [
+            587.6,
+            584.3,
+            715.3,
+            591.4,
+            597.4,
+            824.7,
+            745.2,
+            581.3,
+            576.0,
+            720.1
+          ]
+        },
+        "search": {
+          "median_us": 3188.8,
+          "ci95_us": [
+            3161.0,
+            3216.0
+          ],
+          "trials_us": [
+            3172.5,
+            3216.0,
+            3149.5,
+            3123.6,
+            3273.1,
+            3223.5,
+            3184.5,
+            3193.0,
+            3201.9,
+            3162.5
+          ]
+        }
       },
-      "search": {
-        "median_us": 2787.9,
-        "p95_us": 3257.1,
-        "mean_us": 2891.8,
-        "min_us": 2541.3
+      "search_vs_stream": {
+        "ratio": 5.365,
+        "ratio_ci95": [
+          4.38,
+          5.473
+        ],
+        "U": 100.0,
+        "max_U": 100,
+        "p_value": 1.082508822446903e-05
       },
-      "stream_kib": 913.9,
-      "index_inverted_mb": 0.256
+      "memory": {
+        "stream_bytes": 942211,
+        "event_hashes_bytes": 2186040,
+        "search_index_bytes": 1998442
+      }
     },
     {
       "n": 50000,
-      "stream": {
-        "median_us": 565.6,
-        "p95_us": 905.1,
-        "mean_us": 621.5,
-        "min_us": 472.0
+      "summary": {
+        "stream": {
+          "median_us": 750.4,
+          "ci95_us": [
+            578.6,
+            814.9
+          ],
+          "trials_us": [
+            814.9,
+            836.8,
+            578.6,
+            536.9,
+            655.3,
+            560.5,
+            859.0,
+            759.4,
+            741.5,
+            762.7
+          ]
+        },
+        "search": {
+          "median_us": 11120.9,
+          "ci95_us": [
+            10851.2,
+            12365.7
+          ],
+          "trials_us": [
+            11328.2,
+            11311.4,
+            11058.5,
+            10688.0,
+            10812.1,
+            10877.6,
+            10890.3,
+            13420.0,
+            14327.5,
+            11183.2
+          ]
+        }
       },
-      "search": {
-        "median_us": 9795.7,
-        "p95_us": 11595.0,
-        "mean_us": 9988.6,
-        "min_us": 8778.4
+      "search_vs_stream": {
+        "ratio": 14.819,
+        "ratio_ci95": [
+          13.57,
+          19.416
+        ],
+        "U": 100.0,
+        "max_U": 100,
+        "p_value": 1.082508822446903e-05
       },
-      "stream_kib": 4617.6,
-      "index_inverted_mb": 1.279
+      "memory": {
+        "stream_bytes": 4763128,
+        "event_hashes_bytes": 10932762,
+        "search_index_bytes": 9990707
+      }
     }
   ]
 }

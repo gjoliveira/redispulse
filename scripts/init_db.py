@@ -1,4 +1,4 @@
-"""Initialize RedisPulse: register models/versions and create the search index.
+"""Initialize RedisPulse: register models/versions, create the search index and load the Redis Functions.
 (Database seeding script for development and testing - populates Redis with a known set of models and versions (config/models.json))
 
 Idempotent: existing models and versions are left untouched, and the
@@ -40,7 +40,9 @@ def initialize(client: redis.Redis, config_path: str = CONFIG_PATH) -> dict:
     ]
     reindexed = client.sadd(MODELS_KEY, *existing) if existing else 0
 
-    RedisEventStore(client).ensure_search_index()
+    store = RedisEventStore(client)
+    store.ensure_search_index()
+    store.ensure_functions()
 
     return {
         "models_created": sum(models),
@@ -68,6 +70,7 @@ def main():
         f"{result['versions_existing']} already present"
     )
     print("Search index idx:events ready")
+    print("Redis Functions (metrics) loaded")
 
 
 if __name__ == "__main__":

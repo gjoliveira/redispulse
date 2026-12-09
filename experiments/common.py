@@ -2,7 +2,9 @@
 
 Provides the pieces every benchmark needs: an isolated Redis connection (with
 a guard against the development instance), fast bulk seeding of events, a
-timing loop with warm-up, percentile statistics, and result output.
+timing loop with warm-up, the robust protocol shared by all benchmarks
+(independent trials, shuffled method order, bootstrap confidence intervals,
+Mann-Whitney U tests), memory measurement, and result output.
 
 The benchmarks measure design trade-offs analysed in docs/m2/a4-redis-design.md
 (E2 indexing, E3 metrics). Results are illustrative single-machine numbers, not
@@ -10,12 +12,14 @@ absolute performance guarantees.
 """
 
 import json
+import math
 import platform
 import random
 import re
 import statistics
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 import redis
@@ -197,6 +201,140 @@ def summarize(durations_ns: list[int]) -> dict:
         "mean_us": round(statistics.fmean(us), 1),
         "min_us": round(min(us), 1),
     }
+
+
+# --- robust protocol: trials, confidence intervals, significance -----------
+#
+# Every benchmark follows the same protocol: each configuration is run in
+# several independent trials (fresh data, new seed), the methods are timed
+# in a shuffled order inside each trial, and a trial contributes one value:
+# the median of its timed calls. Trial medians are then summarised with a
+# bootstrap confidence interval and compared with a Mann-Whitney U test.
+# Pure Python, so the benchmarks need no extra dependencies.
+
+BOOTSTRAP_RESAMPLES = 10_000
+
+
+def measure_trial(methods: dict, reps: int, warmup: int, rng) -> dict:
+    """Time every method once, in a random order; return each method's
+    median call duration in microseconds."""
+    order = list(methods)
+    rng.shuffle(order)
+    return {
+        name: statistics.median(measure(methods[name], reps, warmup)) / 1000
+        for name in order
+    }
+
+
+def bootstrap_ci(values: list[float], rng, stat=statistics.median) -> tuple[float, float]:
+    """95% percentile-bootstrap confidence interval of ``stat``."""
+    boots = sorted(
+        stat([rng.choice(values) for _ in values])
+        for _ in range(BOOTSTRAP_RESAMPLES)
+    )
+    return boots[int(0.025 * len(boots))], boots[int(0.975 * len(boots)) - 1]
+
+
+def summarize_trials(values: list[float], rng) -> dict:
+    """Median of the trial medians with its 95% bootstrap CI (µs)."""
+    low, high = bootstrap_ci(values, rng)
+    return {
+        "median_us": round(statistics.median(values), 1),
+        "ci95_us": [round(low, 1), round(high, 1)],
+        "trials_us": [round(v, 1) for v in values],
+    }
+
+
+@lru_cache(maxsize=None)
+def _u_counts(m: int, n: int) -> tuple:
+    """How many orderings of two samples (sizes m, n, no ties) give each
+    value of U; index u -> count. Standard recursion on the largest value."""
+    if m == 0 or n == 0:
+        return (1,)
+    counts = [0] * (m * n + 1)
+    for u, c in enumerate(_u_counts(m - 1, n)):   # largest value is from x
+        counts[u + n] += c
+    for u, c in enumerate(_u_counts(m, n - 1)):   # largest value is from y
+        counts[u] += c
+    return tuple(counts)
+
+
+def mann_whitney(x: list[float], y: list[float]) -> tuple[float, float]:
+    """Exact two-sided Mann-Whitney U test. Returns (U of x, p-value).
+
+    Exact distribution assuming no ties (continuous timings); with 10 vs 10
+    trials the smallest attainable p-value is 2 / C(20, 10) ≈ 1.08e-5.
+    """
+    u = sum(1.0 if a > b else 0.5 if a == b else 0.0 for a in x for b in y)
+    counts = _u_counts(len(x), len(y))
+    total = sum(counts)
+    lower = sum(counts[: int(math.floor(u)) + 1]) / total
+    upper = sum(counts[int(math.ceil(u)):]) / total
+    return u, min(1.0, 2 * min(lower, upper))
+
+
+def compare(slower: list[float], faster: list[float], rng) -> dict:
+    """Effect size and significance of ``slower`` vs ``faster`` trial medians:
+    the ratio of medians with its bootstrap 95% CI, and Mann-Whitney U / p."""
+    boots = sorted(
+        statistics.median([rng.choice(slower) for _ in slower])
+        / statistics.median([rng.choice(faster) for _ in faster])
+        for _ in range(BOOTSTRAP_RESAMPLES)
+    )
+    u, p = mann_whitney(slower, faster)
+    return {
+        "ratio": round(statistics.median(slower) / statistics.median(faster), 3),
+        "ratio_ci95": [round(boots[int(0.025 * len(boots))], 3),
+                       round(boots[int(0.975 * len(boots)) - 1], 3)],
+        "U": u,
+        "max_U": len(slower) * len(faster),
+        "p_value": p,
+    }
+
+
+def fmt_ci(summary: dict, scale: float = 1.0, digits: int = 1) -> str:
+    """'median [low, high]' for a summarize_trials result, optionally scaled."""
+    m = round(summary["median_us"] / scale, digits)
+    lo, hi = (round(v / scale, digits) for v in summary["ci95_us"])
+    return f"{m} [{lo}, {hi}]"
+
+
+def fmt_compare(c: dict) -> list:
+    """Table cells for a compare() result."""
+    return [f"{c['ratio']:.2f}× [{c['ratio_ci95'][0]:.2f}, {c['ratio_ci95'][1]:.2f}]",
+            f"{c['U']:g} / {c['max_U']}", f"{c['p_value']:.1e}"]
+
+
+def protocol_info(args) -> dict:
+    return {
+        "trials": args.trials, "reps_per_trial": args.reps,
+        "warmup": args.warmup, "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "method_order": "shuffled per trial",
+        "statistic": "median of trial medians, 95% percentile-bootstrap CI; "
+                     "exact two-sided Mann-Whitney U on trial medians",
+    }
+
+
+# --- memory -----------------------------------------------------------------
+
+def memory_of(client: redis.Redis, pattern: str) -> tuple[int, int]:
+    """Total bytes (exact MEMORY USAGE) and count of the keys matching
+    ``pattern``."""
+    keys = list(client.scan_iter(match=pattern, count=1000))
+    pipe = client.pipeline(transaction=False)
+    for key in keys:
+        pipe.memory_usage(key, samples=0)
+    return sum(v or 0 for v in pipe.execute()), len(keys)
+
+
+def index_memory_bytes(client: redis.Redis) -> int:
+    """Memory of the Search index, from FT.INFO."""
+    info = client.ft(INDEX).info()
+    if "total_index_memory_sz_mb" in info:
+        return int(float(info["total_index_memory_sz_mb"]) * 1024 * 1024)
+    mb = sum(float(v) for k, v in info.items()
+             if isinstance(k, str) and k.endswith(("_sz_mb", "_size_mb")))
+    return int(mb * 1024 * 1024)
 
 
 # --- output -----------------------------------------------------------------

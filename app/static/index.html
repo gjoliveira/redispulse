@@ -9,100 +9,134 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="dot" id="livedot"></span>
       <h1>RedisPulse</h1>
-      <span class="tagline">LLM inference monitoring</span>
+      <nav class="tabs" aria-label="Views">
+        <a href="#/overview" id="tab-overview" class="tab">Overview</a>
+        <a href="#/investigate" id="tab-investigate" class="tab">Investigate</a>
+      </nav>
     </div>
-    <div class="health" id="health">checking…</div>
+    <div class="controls">
+      <div class="segmented" role="group" aria-label="Time window" id="window">
+        <button type="button" data-window="5">5 min</button>
+        <button type="button" data-window="15">15 min</button>
+        <button type="button" data-window="60">60 min</button>
+      </div>
+      <label class="live"><input type="checkbox" id="live" checked> Auto-refresh 5 s</label>
+      <span class="status" id="status" aria-live="polite">Loading…</span>
+    </div>
   </header>
 
-  <main>
-    <!-- Controls -->
-    <section class="controls card">
-      <label>Version
-        <select id="version"></select>
-      </label>
-      <label>Window
-        <select id="window">
-          <option value="5">5 min</option>
-          <option value="15">15 min</option>
-          <option value="60" selected>60 min</option>
-        </select>
-      </label>
-      <label class="refresh">
-        <input type="checkbox" id="autorefresh"> Live (5s)
-      </label>
-      <button id="refresh" class="btn">Refresh</button>
-      <span class="updated" id="updated"></span>
+  <!-- Overview: all versions at a glance -->
+  <main id="view-overview" class="view" hidden>
+    <section class="kpis" aria-label="All versions">
+      <div class="kpi"><div class="label">Requests</div><div class="value" id="o-requests">—</div><div class="sub" id="o-throughput"></div></div>
+      <div class="kpi"><div class="label">Error rate</div><div class="value" id="o-errorrate">—</div><div class="sub">errors / requests, all versions</div></div>
+      <div class="kpi"><div class="label">Errors</div><div class="value" id="o-errors">—</div><div class="sub">failed requests</div></div>
+      <div class="kpi"><div class="label">Avg latency</div><div class="value" id="o-latency">—</div><div class="sub">mean over all requests</div></div>
     </section>
 
-    <!-- KPI cards -->
-    <section class="cards">
-      <div class="metric card"><div class="label">Requests</div><div class="value" id="m-requests">–</div></div>
-      <div class="metric card"><div class="label">Error rate</div><div class="value" id="m-errorrate">–</div></div>
-      <div class="metric card"><div class="label">Throughput</div><div class="value" id="m-throughput">–</div></div>
-      <div class="metric card"><div class="label">p95 latency</div><div class="value" id="m-p95">–</div></div>
-    </section>
-
-    <!-- Latency timeline -->
-    <section class="card">
-      <h2>Latency timeline — recent events</h2>
-      <div class="chart-wrap">
-        <svg id="chart" viewBox="0 0 600 190" role="img" aria-label="Latency over time"></svg>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Performance by version</h2>
+        <span class="hint">Grouped by model · click a column to sort within models, a row to chart it</span>
       </div>
-      <div class="chart-legend">
-        <span class="k"><span class="swatch"></span> latency (ms)</span>
-        <span class="k"><span class="swatch err"></span> error</span>
+      <div class="scroll table-scroll">
+        <table class="data sortable" id="versions-table">
+          <thead><tr>
+            <th data-sort="model_id">Model</th>
+            <th data-sort="version_id">Version</th>
+            <th data-sort="request_count" class="num">Requests</th>
+            <th data-sort="error_rate" class="num">Error rate</th>
+            <th data-sort="average_latency_ms" class="num">Avg latency</th>
+            <th data-sort="p95_latency_ms" class="num">p95 latency</th>
+          </tr></thead>
+          <tbody><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+        </table>
       </div>
     </section>
 
-    <!-- Latency distribution -->
-    <section class="card">
-      <h2>Latency distribution</h2>
-      <div class="bars" id="latency-bars"></div>
-    </section>
-
-    <!-- Compare two versions -->
-    <section class="card">
-      <h2>Compare versions</h2>
-      <div class="compare-controls">
-        <label>A <select id="cmp-a"></select></label>
-        <label>B <select id="cmp-b"></select></label>
-        <button id="cmp-run" class="btn">Compare</button>
+    <section class="panel">
+      <div class="panel-head">
+        <div class="head-controls">
+          <h2>Recent activity</h2>
+          <label>Version <select id="a-version" aria-label="Version shown in the Recent activity chart"></select></label>
+          <a class="btn" id="a-investigate" href="#/investigate">Investigate version →</a>
+        </div>
+        <span class="hint" id="activity-caption"></span>
       </div>
-      <div class="compare-grid" id="compare"></div>
-    </section>
-
-    <!-- Recent events -->
-    <section class="card">
-      <h2>Recent events</h2>
-      <table class="data" id="events">
-        <thead><tr>
-          <th>Request</th><th>Time</th><th>Latency</th><th>Status</th><th>Error</th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
-    </section>
-
-    <!-- Error search -->
-    <section class="card">
-      <h2>Error search</h2>
-      <div class="search-controls">
-        <input type="text" id="kw" placeholder="keyword, e.g. timeout">
-        <button id="kw-run" class="btn">Search</button>
+      <div id="activity" class="activity"></div>
+      <div class="legend">
+        <span><svg width="10" height="10" aria-hidden="true"><circle cx="5" cy="5" r="3" class="pt"/></svg> successful request</span>
+        <span><svg width="10" height="10" aria-hidden="true"><path d="M2 2L8 8M8 2L2 8" class="err-mark"/></svg> failed request</span>
       </div>
-      <table class="data" id="errors">
-        <thead><tr>
-          <th>Request</th><th>Version</th><th>Type</th><th>Message</th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
     </section>
   </main>
 
-  <footer>
-    <span>Data is simulated. Metrics are not measured Azure results.</span>
-  </footer>
+  <!-- Investigate: one version in detail -->
+  <main id="view-investigate" class="view" hidden>
+    <div class="subhead">
+      <a href="#/overview" class="back">← Overview</a>
+      <label>Version <select id="i-version"></select></label>
+      <span class="meta" id="i-meta"></span>
+    </div>
+
+    <section class="kpis" aria-label="Selected version">
+      <div class="kpi"><div class="label">Requests</div><div class="value" id="i-requests">—</div><div class="sub" id="i-throughput"></div></div>
+      <div class="kpi"><div class="label">Errors</div><div class="value" id="i-errors">—</div><div class="sub" id="i-errorrate"></div></div>
+      <div class="kpi wide">
+        <div class="label">Latency</div>
+        <div class="stats" id="i-latency">
+          <div><span>avg</span><b>—</b></div><div><span>p50</span><b>—</b></div>
+          <div><span>p95</span><b>—</b></div><div><span>p99</span><b>—</b></div>
+        </div>
+        <div class="sub" id="i-latency-note"></div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Recent events</h2>
+          <span class="hint" id="i-events-caption"></span>
+        </div>
+        <div class="chart-box" id="i-chart"></div>
+        <div class="scroll short">
+          <table class="data" id="i-events">
+            <thead><tr><th>Time</th><th>Request</th><th class="num">Latency</th><th>Status</th><th>Error</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head"><h2>Compare</h2><span class="hint">same time window</span></div>
+          <div class="row-controls">
+            <label>with <select id="cmp-b"></select></label>
+            <button type="button" class="btn" id="cmp-run">Compare</button>
+          </div>
+          <div id="compare"><p class="empty">Pick a version to compare with.</p></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2>Error search</h2><span class="hint">error messages, single keyword</span></div>
+          <form class="row-controls" id="search-form">
+            <input type="text" id="kw" placeholder="e.g. timeout" autocomplete="off">
+            <label class="inline"><input type="checkbox" id="kw-scope" checked> this version only</label>
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div class="scroll short">
+            <table class="data" id="errors">
+              <thead><tr><th>Time</th><th>Request</th><th>Version</th><th>Message</th></tr></thead>
+              <tbody><tr><td colspan="4" class="empty">Search error messages by keyword.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer>Simulated data based on the Azure LLM inference trace; not measured Azure performance.</footer>
 
   <script src="app.js"></script>
 </body>
