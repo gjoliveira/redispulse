@@ -9,5 +9,5 @@ Remaining work
 - [ ] Deliverables: Prepare the short report, demo video, and presentation.
 Current state
 - Redis data layer, FastAPI, batch ingestion, and projection implemented.
-- 51 automated tests passing; edge-case fixes complete.
+- Minimal automated test suite: 25 tests (29 cases) passing; edge-case fixes complete.
 - Avoid changing Q10 comparison output unless requirements change.
