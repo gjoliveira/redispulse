@@ -1,337 +1,299 @@
-
 # RedisPulse
 
 **Real-Time LLM Inference Monitoring with Redis**
 
-RedisPulse is an academic project developed for the
-Non-Relational Databases (BDNR) course at FEUP.
+Academic project developed for the Non-Relational Databases (BDNR) course at FEUP. RedisPulse monitors simulated LLM inference workloads, including latency, throughput, errors, token counts and model-version comparisons.
 
-The goal is to design and implement a Redis-based system
-for monitoring LLM inference workloads, including latency,
-throughput, error rates, token usage, and model-version
-comparisons.
+The focus is Redis data modelling, query patterns, consistency and performance trade-offs, rather than training or serving actual LLMs.
 
-## Dataset
+## Redis architecture
 
-RedisPulse uses the Microsoft Azure LLM Inference Trace 2023:
+| Redis feature | Purpose |
+|---|---|
+| Hashes | Model/version metadata, individual events and per-minute metric counters |
+| Sets | Model registry and model–version associations |
+| Streams | Recent events per version, ordered by ingestion |
+| Redis Search | Attribute filtering, projection and full-text error search |
+| t-digests | Approximate latency percentiles (p50/p95/p99) |
+| Redis Functions | Server-side latency recording and windowed metric aggregation |
+| WATCH / MULTI / EXEC | Optimistic concurrency control and grouped writes |
+| TTL / XTRIM | Event and metric retention |
 
-- Conversation workload
-- Code-generation workload
+See the [Redis design](docs/m2/a4-redis-design.md) and [benchmark results](experiments/RESULTS.md) for the design rationale.
 
-Each trace contains:
-- `TIMESTAMP`
-- `ContextTokens`
-- `GeneratedTokens`
+## Dataset and simulation
 
-The dataset does not contain inference latency, errors,
-generated responses, or ground-truth labels.
+The [Microsoft Azure LLM Inference Trace 2023](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md) provides request timestamps, input token counts and output token counts for conversation and code-generation workloads. Latency, failures and model-version assignments are simulated, not measured Azure performance.
 
-We therefore simulate latency, failures, and deployment
-versions while preserving the trace's request timing
-patterns and token counts.
+Initial deployments (registered from `config/models.json`):
 
-Dataset:
-https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md
+| Model | Version | Label | Context window |
+|---|---|---|---:|
+| `llm-conversation` | `conv-v1` | v1.0 | 4096 |
+| `llm-conversation` | `conv-v2` | v1.1 | 8192 |
+| `llm-code` | `code-v1` | v1.0 | 8192 |
+| `llm-code` | `code-v2` | v1.1 | 8192 |
 
-## Simulated models
+Redis is the runtime source of truth. The simulator loads active versions at workload initialization and distributes requests using round-robin. Registration timestamps are generated automatically.
 
-| Model ID | Version ID | Label | Azure workload |
-|---|---|---|---|
-| `llm-conversation` | `conv-v1` | v1.0 | Conversation |
-| `llm-conversation` | `conv-v2` | v1.1 | Conversation |
-| `llm-code` | `code-v1` | v1.0 | Code |
-| `llm-code` | `code-v2` | v1.1 | Code |
-
-These are simulated LLM deployments, not executable
-machine-learning models. They are defined in
-`config/models.json`.
-
-## Simulation
-
-The generator (`simulator/generator.py`) reads Azure requests
-and assigns them alternately to the two versions of the model.
-
-Latency is simulated as:
+Successful generation latency is simulated as:
 
 ```text
-latency_ms = (100 + 0.02 * input_tokens + 6 * output_tokens)
-             * version_factor
-             * random_variation
+(100 + 0.02 × input_tokens + 6 × output_tokens) × version_factor × random_variation
 ```
 
-| Parameter | v1.0 | v1.1 |
-|---|---|---|
-| Version factor | 1.0 | 0.8 |
-| Failure probability | 8% | 2% |
+The version factor is 0.8 for label `v1.1` and 1.0 otherwise; random variation is uniform between 0.9 and 1.1. Failure rules are evaluated in order:
 
-The random variation is uniform between 0.9 and 1.1.
-
-Failed requests receive, in turn, one of four fixed error
-types and messages (`timeout`, `rate_limit`,
-`context_length`, `server_error`; see `ERRORS` in the
-generator), so error keyword search has text to match.
-
-Request IDs have the form `<run_id>-<workload>-<n>`
-(e.g. `3f9a1c2e-code-00001`). The run ID is optional in the
-generator and always set by the ingestion script.
-
-Timestamps are shifted so that the last request of a
-generated batch is close to the current time, while the
-gaps between requests from the trace are preserved.
-
-These parameters are illustrative assumptions, not
-measured Azure service characteristics.
-
-### Data provenance
-
-| Attribute | Source |
+| Error | Condition |
 |---|---|
-| Request timing pattern | Azure trace |
-| Input and output tokens | Azure trace |
-| Model/version assignment | Simulator |
-| Latency | Simulator |
-| Success/failure, error type and message | Simulator |
-| Request ID | Simulator |
+| `rate_limit` | 10 requests have already passed the gateway for that version in the original trace second |
+| `context_length` | Input tokens exceed the version's context window |
+| `timeout` | Simulated generation latency exceeds 5000 ms |
 
-Metrics computed from these events must not be presented
-as measured Azure latency or reliability results. Accuracy
-and other ML-quality metrics are out of scope, because the
-trace has no predictions or labels.
-
-### Sample data
-
-`data/sample/events.jsonl` holds a fixed baseline of 200
-generated events (100 conversation, 100 code-generation),
-shared by both project members for design examples and
-early testing. It was produced by an earlier generator
-version (no run ID, no error messages).
-
-### Known limitations
-
-- Redis only accepts events whose timestamps fall within the
-  last 24 hours. The fixed sample file therefore serves as
-  a reference, not as live ingestion input.
-- Every ingestion run places its events in the period just
-  before it starts (about an hour for the full traces).
-  Runs made close together therefore overlap in time, and
-  their requests add up in the same metric minutes.
-- Both workloads use the same default random seed, so their
-  random patterns are correlated.
-- Versions receive alternating requests rather than identical
-  workloads, so token-count differences can influence
-  version comparisons.
-- Failed requests keep the original output token counts.
-
-## Current functionality
-
-- Load Azure LLM inference traces from CSV
-- Validate model, version, and inference event schemas
-- Generate simulated inference events
-- Initialize Redis (models, versions, search index) and
-  ingest simulated events with two scripts
-- Store models, versions and inference events in Redis
-- Search and filter events with Redis Search
-- Aggregate monitoring metrics, including latency percentiles
-  (p50/p95/p99), and compare versions
-- Apply event and metrics retention
-- Run automated tests against an isolated Redis
-- Run Redis and FastAPI with Docker Compose
-- Check API and Redis connectivity
-- Expose models, versions, events, search, metrics and
-  version comparison through a REST API
-- Serve a web dashboard for monitoring (metrics, latency
-  timeline, version comparison, error search)
-
-The dashboard is an initial version and may still change.
+`data/sample/events.jsonl` is a historical reference from an earlier simulator, not current ingestion input.
 
 ## Project structure
 
 ```text
-redispulse/
-├── app/
-│   ├── main.py            # FastAPI REST API + dashboard mount
-│   ├── schemas.py
-│   ├── redis_registry.py  # models and versions
-│   ├── redis_events.py    # events, search, metrics, retention
-│   └── static/            # web dashboard (HTML/CSS/JS, no build)
-├── config/
-│   └── models.json        # simulated models and versions
-├── data/
-│   ├── raw/               # Azure CSV traces (not in Git)
-│   └── sample/
-│       └── events.jsonl   # shared baseline of 200 events
-├── docs/                  # M1/M2 documentation
-├── experiments/           # Redis trade-off benchmarks (+ RESULTS.md)
-├── scripts/
-│   ├── init_db.py         # register models/versions, create index
-│   ├── ingest_events.py   # generate and ingest simulated events
-│   └── redis_cli/         # native Redis CLI scripts for Q1–Q11
-├── simulator/
-│   ├── generator.py
-│   └── trace_loader.py
-├── tests/
-├── compose.yaml
-├── compose.test.yaml      # isolated Redis for tests
-├── Dockerfile
-└── requirements.txt
+app/                    # FastAPI, schemas, Redis data layer and dashboard
+  redis_registry.py     # Model/version lifecycle
+  redis_events.py       # Ingestion, search, metrics and retention
+  redis_functions.lua   # Server-side metric functions
+  static/               # HTML/CSS/JavaScript dashboard
+config/models.json      # Initial registry configuration
+data/raw/               # Azure CSV files (not tracked in Git)
+data/sample/            # Historical example events
+simulator/              # Trace loader, shared logic, batch/live generators
+scripts/                # Initialization and ingestion
+  redis_cli/            # Native Redis query demonstrations
+experiments/            # Benchmarks, results and analysis notebook
+tests/                  # Automated tests
+docs/                   # Project documentation
+compose.yaml            # Development Redis and API
+compose.test.yaml       # Isolated test Redis
 ```
 
-## Setup
+## Getting started
 
-### Requirements
+Requirements: Python 3.12+, Docker and Docker Compose. Run commands from the repository root.
 
-- Python 3.12 or newer
-- Docker and Docker Compose
-
-### Start Redis and FastAPI
+### 1. Install Python dependencies
 
 ```bash
-docker compose up --build -d
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-Check the API:
+### 2. Prepare the dataset
 
-http://localhost:8001/health
+Download the two CSV files from the [official dataset page](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md) and place them in `data/raw/`:
 
-### Prepare the Azure datasets
-
-Download the conversation and code CSV files from the
-official dataset page and place them in `data/raw/`.
-
-Expected filenames:
+```bash
+mkdir -p data/raw
+```
 
 - `AzureLLMInferenceTrace_conv.csv`
 - `AzureLLMInferenceTrace_code.csv`
 
-The original CSV files are excluded from Git.
-
-### Initialize and populate Redis
-
-From the project root, with the Python environment active
-and Redis running (`docker compose up -d`). The scripts
-connect to `REDIS_URL` (default `redis://localhost:6379`)
-and never delete existing data.
+### 3. Start Redis and the API
 
 ```bash
-# Register the models and versions from config/models.json
-# and create the Redis Search index. Safe to run repeatedly.
+docker compose up -d --build
+docker compose ps
+curl -s http://localhost:8001/health
+```
+
+Redis listens on port 6379; the API listens on port 8001. Expected health response: `{"api":"ok","redis":"connected"}`.
+
+### 4. Initialize Redis
+
+```bash
+export REDIS_URL=redis://localhost:6379/0
 python -m scripts.init_db
+```
 
-# Generate events from the Azure traces and ingest them
-# (1000 requests per workload by default).
+Registers configured models and versions, creates the Search index and loads Redis Functions. Existing records are preserved; initialization does not reactivate archived entities.
+
+### 5. Populate and monitor
+
+```bash
+python -m scripts.ingest_events --mode batch --limit 1000
+```
+
+Open the [dashboard](http://localhost:8001/) or [interactive API documentation](http://localhost:8001/docs).
+
+## Workload simulator
+
+| Mode | Behaviour |
+|---|---|
+| `live` (default) | Progressively ingests requests using trace inter-arrival times, scaled by replay speed. Preserves relative timing across selected workloads. |
+| `batch` | Reconstructs historical timestamps ending near the current time for each workload and ingests without replay delays. |
+
+### Command examples
+
+```bash
+# Live replay of both workloads at original speed
 python -m scripts.ingest_events
-python -m scripts.ingest_events --limit 20000   # full traces
-python -m scripts.ingest_events --workload code --run-id demo1
+
+# Accelerated live demo
+python -m scripts.ingest_events --mode live --limit 100 --speed 10
+
+# Only the code workload
+python -m scripts.ingest_events --mode live --workload code --limit 100 --speed 10
+
+# Populate historical events immediately
+python -m scripts.ingest_events --mode batch --limit 1000
+
+# Load the full available traces
+python -m scripts.ingest_events --mode batch --limit 20000
+
+# Explicit run identifier
+python -m scripts.ingest_events --mode batch --workload conversation --limit 100 --run-id demo1
+
+# Display all arguments
+python -m scripts.ingest_events --help
 ```
 
-Each ingestion run uses a new random run ID as the
-request-ID prefix, so it can be repeated against the same
-Redis. Re-using a `--run-id` is safe: Redis rejects those
-events as duplicates, and the script reports them.
+| Argument | Description | Default |
+|---|---|---|
+| `--mode` | `live` or `batch` | `live` |
+| `--limit` | Positive request limit per workload | `1000` |
+| `--workload` | `conversation` or `code` | Both |
+| `--speed` | Positive finite replay multiplier; non-unit values only in live mode | `1.0` |
+| `--run-id` | Request-ID prefix | Random 8-character ID |
 
-To only print a few generated events without Redis:
+Request IDs follow `<run-id>-<workload>-<number>`. Reusing a run ID can produce duplicates; use a new ID for independent runs. The script reports accepted, duplicate and rejected events.
+
+Archived models and models without active versions are skipped. Archiving a model archives all associated versions; archiving a version does not archive its model. Historical queries remain available within retention limits.
+
+## REST API
+
+Base URL: `http://localhost:8001`. Full request schemas and interactive examples: [Swagger UI](http://localhost:8001/docs).
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/health` | API/Redis connectivity |
+| GET | `/models` | List models (Q1) |
+| POST | `/models` | Register model (Q1) |
+| GET | `/models/{model_id}` | Retrieve model (Q1) |
+| PATCH | `/models/{model_id}` | Update name/description (Q3) |
+| POST | `/models/{model_id}/archive` | Cascade archive (Q3) |
+| DELETE | `/models/{model_id}` | Delete unused model (Q3) |
+| GET | `/models/{model_id}/versions` | List versions (Q2) |
+| POST | `/versions` | Register version (Q2) |
+| GET | `/versions/{version_id}` | Retrieve version (Q2) |
+| PATCH | `/versions/{version_id}` | Update version label (Q3) |
+| POST | `/versions/{version_id}/archive` | Archive version (Q3) |
+| DELETE | `/versions/{version_id}` | Delete unused version (Q3) |
+| POST | `/events` | Ingest event (Q4) |
+| GET | `/events/{request_id}` | Retrieve event (Q5) |
+| GET | `/versions/{version_id}/events` | Latest events (Q6) |
+| GET | `/events` | Filter/project events (Q7) |
+| GET | `/errors` | Full-text error search (Q8) |
+| GET | `/versions/{version_id}/metrics` | Windowed metrics (Q9) |
+| GET | `/compare` | Compare versions (Q10) |
+
+### Query examples
+
+Run after initialization and ingestion. Metrics windows are 5, 15 or 60 minutes.
 
 ```bash
-python -m simulator.generator
+API=http://localhost:8001
+
+# Registry
+curl -s "$API/models"
+curl -s "$API/models/llm-conversation/versions"
+
+# Latest events
+curl -s "$API/versions/conv-v1/events?limit=5"
+
+# Metrics and comparison
+curl -s "$API/versions/conv-v1/metrics?window=15"
+curl -s "$API/compare?version_a=conv-v1&version_b=conv-v2&window=60"
+
+# Error search
+curl -s "$API/errors?keyword=timeout&version_id=conv-v1&limit=5"
+
+# Filter events from the last hour, projecting selected fields
+NOW=$(python -c 'import time; print(time.time_ns() // 1000000)')
+curl -s "$API/events?version_id=conv-v1&start_ms=$((NOW-3600000))&end_ms=$NOW&status=error&fields=request_id,latency_ms&limit=10"
 ```
 
-## API
+For formatted JSON, append `| python -m json.tool` to a query.
 
-With Docker Compose running, the API is at
-`http://localhost:8001`. Interactive documentation is at
-http://localhost:8001/docs. The API creates the search index
-at startup if it is missing.
+### Registry and ingestion examples
 
-| Method | Path | Purpose | Query |
-|---|---|---|---|
-| GET | `/health` | API and Redis status | |
-| GET | `/models` | List models | Q1 |
-| POST | `/models` | Register a model | Q1 |
-| GET | `/models/{model_id}` | Get a model | Q1 |
-| PATCH | `/models/{model_id}` | Update `name` / `description` | Q3 |
-| POST | `/models/{model_id}/archive` | Archive a model | Q3 |
-| DELETE | `/models/{model_id}` | Delete an unused model | Q3 |
-| GET | `/models/{model_id}/versions` | List a model's versions | Q2 |
-| POST | `/versions` | Register a version | Q2 |
-| GET | `/versions/{version_id}` | Get a version | Q2 |
-| PATCH | `/versions/{version_id}` | Update `version_label` | Q3 |
-| POST | `/versions/{version_id}/archive` | Archive a version | Q3 |
-| DELETE | `/versions/{version_id}` | Delete an unused version | Q3 |
-| POST | `/events` | Ingest one inference event | Q4 |
-| GET | `/events/{request_id}` | Get an event | Q5 |
-| GET | `/versions/{version_id}/events?limit=10` | Latest events of a version | Q6 |
-| GET | `/events?version_id=&start_ms=&end_ms=[&status=&min_latency_ms=&limit=]` | Filter events | Q7 |
-| GET | `/errors?keyword=[&version_id=&start_ms=&end_ms=&limit=]` | Search error messages | Q8 |
-| GET | `/versions/{version_id}/metrics?window=5` | Metrics for 5, 15 or 60 minutes | Q9 |
-| GET | `/compare?version_a=&version_b=&window=5` | Compare two versions | Q10 |
-
-Errors: `404` for unknown models, versions or events; `409`
-for duplicates and for deleting records that are still in
-use (versions or inference history); `422` for invalid
-input, including events for unknown or archived versions
-and timestamps outside the last 24 hours.
-
-Examples (after `init_db` and `ingest_events`):
+Use a separate demo model to avoid archiving the simulator's default deployments.
 
 ```bash
-curl localhost:8001/models
-curl localhost:8001/models/llm-conversation/versions
-curl "localhost:8001/versions/conv-v1/events?limit=5"
-curl "localhost:8001/versions/conv-v1/metrics?window=15"
-curl "localhost:8001/compare?version_a=conv-v1&version_b=conv-v2&window=60"
-curl "localhost:8001/errors?keyword=timeout&version_id=conv-v1&limit=5"
+# Create model
+curl -s -X POST "$API/models" -H 'Content-Type: application/json' \
+  -d '{"model_id":"demo-model","name":"Demo","description":"API example"}'
 
-NOW=$(date +%s000)
-curl "localhost:8001/events?version_id=conv-v1&start_ms=$((NOW-3600000))&end_ms=$NOW&status=error&min_latency_ms=1000"
+# Create version
+curl -s -X POST "$API/versions" -H 'Content-Type: application/json' \
+  -d '{"version_id":"demo-v1","model_id":"demo-model","version_label":"v1.0","context_window":4096}'
 
-curl -X POST localhost:8001/events -H 'content-type: application/json' -d "{
-  \"request_id\": \"manual-1\", \"model_id\": \"llm-conversation\",
-  \"version_id\": \"conv-v2\", \"timestamp_ms\": $NOW,
-  \"input_tokens\": 120, \"output_tokens\": 40, \"latency_ms\": 512.5,
-  \"status\": \"error\", \"error_type\": \"timeout\",
-  \"error_message\": \"Upstream timeout after 30 seconds\"}"
-curl localhost:8001/events/manual-1
+# Update model metadata
+curl -s -X PATCH "$API/models/demo-model" -H 'Content-Type: application/json' \
+  -d '{"description":"Updated demo"}'
+
+# Ingest an event with a current timestamp and unique ID
+NOW=$(python -c 'import time; print(time.time_ns() // 1000000)')
+curl -s -X POST "$API/events" -H 'Content-Type: application/json' \
+  -d "{\"request_id\":\"manual-$NOW\",\"model_id\":\"demo-model\",\"version_id\":\"demo-v1\",\"timestamp_ms\":$NOW,\"input_tokens\":120,\"output_tokens\":40,\"latency_ms\":512.5,\"status\":\"success\"}"
+
+# Retrieve the event
+curl -s "$API/events/manual-$NOW"
+
+# Archive a version, then its parent model
+curl -s -X POST "$API/versions/demo-v1/archive"
+curl -s -X POST "$API/models/demo-model/archive"
 ```
 
-Models are listed from the `models` Set, which is
-maintained when models are created or deleted. Re-running
-`python -m scripts.init_db` adds configured models that
-already exist but are missing from the Set (it only adds Set
-members and never changes model data). Other models created
-before the Set was introduced are not listed, although they
-remain accessible by ID.
+These demo records remain in Redis. Entities with inference history cannot be deleted; there is no reactivation endpoint. HTTP 404 indicates missing resources, 409 conflicts (including duplicates and forbidden registry operations), and 422 invalid input or rejected ingestion.
 
 ## Dashboard
 
-RedisPulse ships a small web dashboard, served by the same
-FastAPI app (no separate frontend build). It shows per-version
-monitoring metrics (request count, error rate, throughput,
-average latency and p50/p95/p99), a latency timeline of recent
-events, a side-by-side version comparison, recent events, and
-error-message search. A **Live** toggle refreshes it every 5
-seconds.
+Open http://localhost:8001/ (redirects to `/dashboard/`). No separate frontend build is required.
 
-With Docker Compose running, open:
+The dashboard provides per-version metrics, latency timelines, version comparison, recent events, error search and a Developer Mode showing the Redis operations behind panels. Live refresh runs every five seconds. If recent metrics are empty, ingest fresh events.
 
-http://localhost:8001/
-
-(`/` redirects to `/dashboard/`.) It calls the REST endpoints
-above from the same origin, so no extra configuration is needed.
-
-The dashboard only shows **recent** activity, because Redis keeps
-events for 24 hours and the windows are 5/15/60 minutes. If the
-charts are empty, ingest fresh events and reload:
+## Native Redis commands
 
 ```bash
-python -m scripts.ingest_events
+# Open an interactive Redis CLI
+docker compose exec redis redis-cli
+
+# Inspect the registry, recent events and loaded functions
+docker compose exec -T redis redis-cli SMEMBERS models
+docker compose exec -T redis redis-cli HGETALL version:conv-v1
+docker compose exec -T redis redis-cli XREVRANGE events:conv-v1 + - COUNT 5
+docker compose exec -T redis redis-cli FT.INFO idx:events
+docker compose exec -T redis redis-cli FUNCTION LIST
 ```
 
-This is an initial version and may change.
+The native-query scripts demonstrate Q1–Q11 using a separate `cli-demo` dataset:
 
-### Run tests
+```bash
+bash scripts/redis_cli/run_all.sh
+```
 
-The Redis tests use a separate Redis container on port 6380, so
-they never affect the development data in the main Redis (port 6379).
+| Script | Purpose |
+|---|---|
+| `00_seed.sh` | Prepare demo data |
+| `10_registry.sh` | Registry operations (Q1–Q3) |
+| `20_events.sh` | Ingestion and event retrieval (Q4–Q6) |
+| `30_search.sh` | Filtering and search (Q7–Q8) |
+| `40_metrics.sh` | Metric query examples (Q9–Q10) |
+| `50_retention.sh` | Retention (Q11) |
+
+**Current caveat:** the CLI scripts include legacy metric and seed examples and do not fully reproduce the final t-digest/Redis Functions implementation. See [CLI documentation](scripts/redis_cli/README.md).
+
+## Testing
+
+Use the isolated Redis instance on port 6380, not development Redis on 6379.
 
 ```bash
 docker compose -f compose.test.yaml up -d
@@ -339,23 +301,60 @@ python -m pytest tests/ -q
 docker compose -f compose.test.yaml down
 ```
 
+## Experiments
+
+The benchmarks compare Streams with Search for recent-event retrieval, and on-demand metric computation with pre-aggregated counters and t-digests. They measure latency, memory and percentile accuracy.
+
+```bash
+docker compose -f compose.test.yaml up -d
+python -m experiments.benchmark_streams_vs_search
+python -m experiments.benchmark_metrics
+docker compose -f compose.test.yaml down
+```
+
+Benchmarks flush the isolated test database. Do not target development Redis or run tests concurrently with benchmarks. See [experiment instructions](experiments/README.md) for flags and [results](experiments/RESULTS.md) for conclusions.
+
+To regenerate figures:
+
+```bash
+python -m pip install matplotlib jupyter
+jupyter nbconvert --to notebook --execute --inplace experiments/analysis.ipynb
+```
+
+## Known limitations
+
+- Latency and errors are synthetic; version comparisons are affected by different assigned requests. Failed events retain original trace output token counts.
+- Routing is fixed when a workload is loaded. Mid-replay archiving causes subsequent events for that version to be rejected, not rerouted.
+- Live replay uses synchronous ingestion; processing overhead may affect timing at high replay speeds.
+- Events are accepted from the previous 24 hours up to 60 seconds in the future. Event Hash TTL and Stream retention use ingestion time; metric counters (7 days) and t-digests (24 hours) use event-minute buckets. Stream trimming occurs on ingestion or explicit trimming.
+- Metrics use minute buckets rather than exact sliding windows, and percentiles are approximate. Usage markers are permanent.
+- Redis transactions do not automatically roll back runtime command errors.
+
+## Service management
+
+```bash
+# Rebuild the API after code changes
+docker compose up -d --build api
+
+# Inspect logs
+docker compose logs -f api
+
+# Stop services without removing containers
+docker compose stop
+
+# Remove development containers
+docker compose down
+```
+
+Do not assume container removal preserves development data: the Compose file does not configure a named persistent volume.
+
 ## Documentation
 
 - [Project plan](docs/PLAN.md)
-- [Requirements coverage](docs/requirements-coverage.md)
-- M2: [requirements](docs/m2/a1-requirements.md),
-  [queries](docs/m2/a2-queries.md),
-  [conceptual model](docs/m2/a3-conceptual-model.md),
-  [Redis design](docs/m2/a4-redis-design.md)
-- [Benchmark results](experiments/RESULTS.md) and
-  [native Redis queries](scripts/redis_cli/README.md)
-
-## Project status
-
-The data simulator, the Redis database design (M2),
-the Redis data layer, the initialization and ingestion
-scripts, the REST API, and an initial monitoring dashboard
-are implemented.
-
-Native Redis CLI scripts (`scripts/redis_cli/`) and trade-off
-benchmarks (`experiments/`) document and measure the design.
+- [Requirements coverage](docs/m2/requirements-coverage.md)
+- [Requirements](docs/m2/a1-requirements.md)
+- [Queries and access patterns](docs/m2/a2-queries.md)
+- [Conceptual model](docs/m2/a3-conceptual-model.md)
+- [Redis design](docs/m2/a4-redis-design.md)
+- [Native Redis queries](scripts/redis_cli/README.md)
+- [Experiments](experiments/README.md) and [results](experiments/RESULTS.md)
