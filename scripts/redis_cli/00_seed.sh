@@ -12,7 +12,8 @@
 # What it creates:
 #   - 1 model (cli-demo) and 2 versions (cli-v1, cli-v2)
 #   - 18 inference events with chosen latencies and a few errors
-#   - the matching per-minute metric buckets
+#   - the matching per-minute metric buckets and latency t-digests
+#   - the RedisPulse metrics functions
 #   - the idx:events Search index, if it does not already exist
 #
 # Timestamps are placed in the last ~3 minutes, so a 5-minute window sees
@@ -28,6 +29,7 @@ note "Removing any previous cli-* demo keys so the seed is reproducible."
 for pattern in \
     "model:cli-*" "version:cli-*" "versions:cli-*" \
     "events:cli-*" "event:cli-*" "metrics:cli-*" \
+    "latency:cli-*" "latency-merge:cli-*" \
     "request-used:cli-*" "version-used:cli-*" "model-used:cli-*"; do
     # Collect matching keys and delete them in one go, if any.
     keys=$($REDIS_CLI --scan --pattern "$pattern")
@@ -50,6 +52,12 @@ else
         latency_ms NUMERIC status TAG error_message TEXT >/dev/null
 fi
 
+# --- Redis Functions -------------------------------------------------------
+
+note "Loading the RedisPulse metrics functions."
+$REDIS_CLI -e -x FUNCTION LOAD REPLACE \
+    < ../../app/redis_functions.lua >/dev/null || exit 1
+
 # --- 3. Model and versions --------------------------------------------------
 
 # Reference time for the synthetic demonstration dataset.
@@ -69,6 +77,7 @@ $REDIS_CLI SADD models "$MODEL" >/dev/null
 for v in "$V1" "$V2"; do
     $REDIS_CLI HSET "version:$v" \
         version_id "$v" model_id "$MODEL" version_label "$v" \
+        context_window 4096 \
         created_at_ms "$CREATED_AT_MS" status active >/dev/null
 
     $REDIS_CLI SADD "versions:$MODEL" "$v" >/dev/null
@@ -79,10 +88,11 @@ done
 # add_event <version> <id> <seconds_ago> <latency> <status> [err_type] [err_msg]
 add_event() {
     local v=$1 id=$2 ago=$3 lat=$4 status=$5 etype=${6:-} emsg=${7:-}
-    local ts minute expireat
+    local ts minute expireat digest_expireat
     ts=$(( NOW - ago * 1000 ))
     minute=$(minute_of "$ts")
-    expireat=$(( minute / 1000 + 604800 + 60 ))   # 7 days + 1 min after minute
+    expireat=$(( minute / 1000 + 604800 + 60 ))
+    digest_expireat=$(( minute / 1000 + 86400 + 60 ))
 
     # The individually addressable event Hash (indexed by Redis Search).
     if [ "$status" = "error" ]; then
@@ -100,10 +110,18 @@ add_event() {
     $REDIS_CLI EXPIRE "event:$id" 86400 >/dev/null
 
     # The per-version Stream (recent-history view).
-    $REDIS_CLI XADD "events:$v" '*' \
-        request_id "$id" model_id "$MODEL" version_id "$v" \
-        timestamp_ms "$ts" input_tokens 100 output_tokens 50 \
-        latency_ms "$lat" status "$status" >/dev/null
+    if [ "$status" = "error" ]; then
+        $REDIS_CLI XADD "events:$v" '*' \
+            request_id "$id" model_id "$MODEL" version_id "$v" \
+            timestamp_ms "$ts" input_tokens 100 output_tokens 50 \
+            latency_ms "$lat" status "$status" \
+            error_type "$etype" error_message "$emsg" >/dev/null
+    else
+        $REDIS_CLI XADD "events:$v" '*' \
+            request_id "$id" model_id "$MODEL" version_id "$v" \
+            timestamp_ms "$ts" input_tokens 100 output_tokens 50 \
+            latency_ms "$lat" status "$status" >/dev/null
+    fi
 
     # Usage / duplicate markers.
     $REDIS_CLI SET "request-used:$id" 1 >/dev/null
@@ -117,6 +135,11 @@ add_event() {
         $REDIS_CLI HINCRBY "metrics:$v:$minute" errors 1 >/dev/null
     fi
     $REDIS_CLI EXPIREAT "metrics:$v:$minute" "$expireat" >/dev/null
+
+    # Per-minute latency t-digest.
+    $REDIS_CLI -e FCALL record_latency 1 \
+        "latency:$v:$minute" \
+        "$lat" "$digest_expireat" >/dev/null || exit 1
 }
 
 TIMEOUT_MSG="Upstream timeout after 30 seconds"
