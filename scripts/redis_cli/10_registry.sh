@@ -11,6 +11,9 @@ set -u
 cd "$(dirname "$0")"
 . ./lib.sh
 
+
+# --- Q1: Model metadata ----------------------------------------------------
+
 section "Q1 — Create a model or retrieve metadata by model ID"
 
 note "Retrieve the seeded model (Hash)."
@@ -33,6 +36,9 @@ run HSET model:cli-scratch \
 run SADD models cli-scratch
 run HGETALL model:cli-scratch
 
+
+# --- Q2: Version metadata --------------------------------------------------
+
 section "Q2 — Create a version or list versions of a model"
 
 note "List the versions of the seeded model (Set), then read one."
@@ -52,35 +58,145 @@ run HSET version:cli-scratch-v1 \
     version_id cli-scratch-v1 \
     model_id cli-scratch \
     version_label v1.0 \
+    context_window 4096 \
     created_at_ms "$VERSION_CREATED_AT_MS" \
     status active
+
 run SADD versions:cli-scratch cli-scratch-v1
+run HGETALL version:cli-scratch-v1
+
+note "Create a second version for the archive demonstration."
+
+VERSION_CREATED_AT_MS=$(now_ms)
+
+if [ "$VERSION_CREATED_AT_MS" -lt "$MODEL_CREATED_AT_MS" ]; then
+    echo "Version cannot be created before its model" >&2
+    exit 1
+fi
+
+run HSET version:cli-scratch-v2 \
+    version_id cli-scratch-v2 \
+    model_id cli-scratch \
+    version_label v2.0 \
+    context_window 8192 \
+    created_at_ms "$VERSION_CREATED_AT_MS" \
+    status active
+
+run SADD versions:cli-scratch cli-scratch-v2
+run HGETALL version:cli-scratch-v2
+
+note "List all versions of the scratch model."
+run SMEMBERS versions:cli-scratch
+
+
+# --- Q3: Update, archive and delete metadata -------------------------------
 
 section "Q3 — Update, archive, or delete model/version metadata"
 
+
+# Update model and version metadata.
+
 note "Update editable fields (name/description) on the scratch model."
-run HSET model:cli-scratch name "Renamed scratch" description "Updated by Q3"
+
+run HSET model:cli-scratch \
+    name "Renamed scratch" \
+    description "Updated by Q3"
+
 run HGETALL model:cli-scratch
 
+note "Update the editable version label."
+
+run HSET version:cli-scratch-v1 version_label v1.1
+run HGETALL version:cli-scratch-v1
+
+
+# Archive an individual version.
+
 note "Archiving is a status change, not a deletion — history is preserved."
+
+note "Archive one version without affecting its model or other versions."
+
 run HSET version:cli-scratch-v1 status archived
+
 run HGET version:cli-scratch-v1 status
+run HGET version:cli-scratch-v2 status
+run HGET model:cli-scratch status
 
-note "Deletion is refused when a record is still in use. The checks are:"
-note "  a model with versions  -> SCARD versions:<model> > 0"
+
+# Archive a model and cascade to its versions.
+
+note "Archive the model and all its versions atomically."
+
+$REDIS_CLI -e <<EOF
+MULTI
+HSET model:cli-scratch status archived
+HSET version:cli-scratch-v1 status archived
+HSET version:cli-scratch-v2 status archived
+EXEC
+EOF
+
+if [ "$?" -ne 0 ]; then
+    echo "Model archive transaction failed" >&2
+    exit 1
+fi
+
+run HGET model:cli-scratch status
+run HGET version:cli-scratch-v1 status
+run HGET version:cli-scratch-v2 status
+
+
+# Demonstrate deletion restrictions.
+
+note "Deletion is refused when a record is still in use."
+
+note "A model cannot be deleted while it has versions."
 run SCARD "versions:$MODEL"
-note "  a version with history -> EXISTS version-used:<version> = 1"
+
+note "A model cannot be deleted if it has inference history."
+run EXISTS "model-used:$MODEL"
+
+note "A version cannot be deleted if it has inference history."
 run EXISTS "version-used:$V1"
-note "Both are true for the seeded data, so those records would NOT be deleted."
 
-note "The scratch version has no history, so it can be safely deleted."
-run EXISTS version-used:cli-scratch-v1
-run DEL version:cli-scratch-v1
-run SREM versions:cli-scratch cli-scratch-v1
+note "The seeded records must not be deleted."
 
-note "The scratch model now has no versions and no history, so delete it too."
+
+# Delete the scratch versions.
+
+note "Delete the scratch versions if they have no history."
+
+for v in cli-scratch-v1 cli-scratch-v2; do
+
+    run EXISTS "version-used:$v"
+
+    VERSION_USED=$($REDIS_CLI -e --raw EXISTS "version-used:$v") || exit 1
+
+    if [ "$VERSION_USED" != "0" ]; then
+        echo "Cannot delete version with history: $v" >&2
+        exit 1
+    fi
+
+    run DEL "version:$v"
+    run SREM versions:cli-scratch "$v"
+
+done
+
+
+# Delete the scratch model.
+
+note "Delete the scratch model if it has no versions or history."
+
 run SCARD versions:cli-scratch
 run EXISTS model-used:cli-scratch
+
+VERSION_COUNT=$($REDIS_CLI -e --raw SCARD versions:cli-scratch) || exit 1
+MODEL_USED=$($REDIS_CLI -e --raw EXISTS model-used:cli-scratch) || exit 1
+
+if [ "$VERSION_COUNT" != "0" ] || [ "$MODEL_USED" != "0" ]; then
+    echo "Cannot delete scratch model" >&2
+    exit 1
+fi
+
 run DEL model:cli-scratch versions:cli-scratch
 run SREM models cli-scratch
 
