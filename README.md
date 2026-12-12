@@ -180,47 +180,82 @@ redispulse/
 
 ### Requirements
 
+- Git
 - Python 3.12 or newer
 - Docker and Docker Compose
 
-### Start Redis and FastAPI
+### Get the code
 
 ```bash
-docker compose up --build -d
+git clone https://github.com/gjoliveira/redispulse.git
+cd redispulse
 ```
 
-Check the API:
+### Python environment
 
-http://localhost:8001/health
+The scripts and tests run on the host, so they need a local
+Python environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
 ### Prepare the Azure datasets
 
-Download the conversation and code CSV files from the
-official dataset page and place them in `data/raw/`.
+The trace CSV files are excluded from Git. Download them from
+the official dataset repository (see [Dataset](#dataset)) into
+`data/raw/`:
+
+```bash
+mkdir -p data/raw
+curl -L -o data/raw/AzureLLMInferenceTrace_conv.csv \
+  https://raw.githubusercontent.com/Azure/AzurePublicDataset/master/data/AzureLLMInferenceTrace_conv.csv
+curl -L -o data/raw/AzureLLMInferenceTrace_code.csv \
+  https://raw.githubusercontent.com/Azure/AzurePublicDataset/master/data/AzureLLMInferenceTrace_code.csv
+ls data/raw
+```
 
 Expected filenames:
 
 - `AzureLLMInferenceTrace_conv.csv`
 - `AzureLLMInferenceTrace_code.csv`
 
-The original CSV files are excluded from Git.
+### Start Redis and FastAPI
+
+```bash
+docker compose up --build -d
+docker compose ps
+```
+
+Check the API:
+
+```bash
+curl localhost:8001/health
+# {"api":"ok","redis":"connected"}
+```
 
 ### Initialize and populate Redis
 
 From the project root, with the Python environment active
-and Redis running (`docker compose up -d`). The scripts
-connect to `REDIS_URL` (default `redis://localhost:6379`)
-and never delete existing data.
+and Redis running. The scripts connect to `REDIS_URL`
+(default `redis://localhost:6379`) and never delete existing
+data.
 
 ```bash
 # Register the models and versions from config/models.json
 # and create the Redis Search index. Safe to run repeatedly.
 python -m scripts.init_db
 
-# Generate events from the Azure traces and ingest them
-# (1000 requests per workload by default).
+# Generate events from the Azure traces and ingest them.
+# The default live mode replays the trace in real time:
+# 1000 requests per workload, about 10 minutes. Leave it
+# running and open the dashboard (see Dashboard).
 python -m scripts.ingest_events
-python -m scripts.ingest_events --limit 20000   # full traces
+python -m scripts.ingest_events --speed 2              # twice as fast
+python -m scripts.ingest_events --mode batch           # all at once
+python -m scripts.ingest_events --limit 20000          # full traces
 python -m scripts.ingest_events --workload code --run-id demo1
 ```
 
@@ -234,6 +269,24 @@ To only print a few generated events without Redis:
 ```bash
 python -m simulator.generator
 ```
+
+### Inspect Redis directly
+
+```bash
+docker compose exec redis redis-cli
+```
+
+### Stop
+
+Stop a running ingestion with `Ctrl+C`, then:
+
+```bash
+docker compose down
+```
+
+The Redis container has no volume, so `down` deletes all
+Redis data; run `init_db` and `ingest_events` again after the
+next `up`.
 
 ## API
 
@@ -308,7 +361,7 @@ FastAPI app (no separate frontend build). It shows per-version
 monitoring metrics (request count, error rate, throughput,
 average latency and p50/p95/p99), a latency timeline of recent
 events, a side-by-side version comparison, recent events, and
-error-message search. A **Live** toggle refreshes it every 5
+error-message search. **Auto-refresh** updates it every 5
 seconds.
 
 With Docker Compose running, open:
@@ -325,6 +378,11 @@ charts are empty, ingest fresh events and reload:
 ```bash
 python -m scripts.ingest_events
 ```
+
+**Developer view** (checkbox in the header) adds a `{ }` button
+to each panel. It opens the Redis queries behind that panel and,
+for each value shown, its formula and the query it comes from.
+Each query can be copied and run in `redis-cli`.
 
 This is an initial version and may change.
 
