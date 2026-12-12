@@ -75,7 +75,12 @@ compose.test.yaml       # Isolated test Redis
 
 ## Getting started
 
-Requirements: Python 3.12+, Docker and Docker Compose. Run commands from the repository root.
+Requirements: Git, Python 3.12+, Docker and Docker Compose. Run commands from the repository root.
+
+```bash
+git clone https://github.com/gjoliveira/redispulse.git
+cd redispulse
+```
 
 ### 1. Install Python dependencies
 
@@ -87,10 +92,15 @@ python -m pip install -r requirements.txt
 
 ### 2. Prepare the dataset
 
-Download the two CSV files from the [official dataset page](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md) and place them in `data/raw/`:
+The CSV files are not in Git. Download them from the [official dataset page](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md) into `data/raw/`:
 
 ```bash
 mkdir -p data/raw
+curl -L -o data/raw/AzureLLMInferenceTrace_conv.csv \
+  https://raw.githubusercontent.com/Azure/AzurePublicDataset/master/data/AzureLLMInferenceTrace_conv.csv
+curl -L -o data/raw/AzureLLMInferenceTrace_code.csv \
+  https://raw.githubusercontent.com/Azure/AzurePublicDataset/master/data/AzureLLMInferenceTrace_code.csv
+ls data/raw
 ```
 
 - `AzureLLMInferenceTrace_conv.csv`
