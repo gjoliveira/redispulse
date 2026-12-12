@@ -19,6 +19,7 @@ const state = {
   window: 15,
   sort: { key: "error_rate", asc: false },
   compareWith: null,
+  eventFilter: "all",   // Recent events: "all" or "error"
 };
 
 let registry = [];          // [{version_id, version_label, status, model_id, model_name}]
@@ -134,6 +135,14 @@ function fillVersionSelect(select, selected) {
 const findVersion = (id) => registry.find((v) => v.version_id === id);
 const metricsOf = (id) => api(`/versions/${enc(id)}/metrics?window=${state.window}`);
 const eventsOf = (id) => api(`/versions/${enc(id)}/events?limit=${EVENTS_LIMIT}`);
+// Recent events panel. "All" is the newest EVENTS_LIMIT events, which a busy
+// version fills in seconds; "Errors" searches the whole window for failures.
+const recentEventsOf = (id) => state.eventFilter === "error"
+  ? api(`/events?${new URLSearchParams({
+    version_id: id, start_ms: windowStart(), end_ms: Date.now(),
+    status: "error", limit: EVENTS_LIMIT,
+  })}`)
+  : eventsOf(id);
 const windowStart = () => Date.now() - state.window * 60_000;
 
 // --- routing ----------------------------------------------------------------
@@ -490,14 +499,16 @@ async function refreshInvestigate() {
     `${v.model_name} (${v.model_id}) · label ${v.version_label}`,
     v.status === "archived" ? h("span", { class: "tag" }, "archived") : "");
 
+  const filter = state.eventFilter;
   const [m, events, cmp] = await Promise.all([
     metricsOf(vid),
-    eventsOf(vid),
+    recentEventsOf(vid),
     other && other !== vid
       ? api(`/compare?version_a=${enc(vid)}&version_b=${enc(other)}&window=${w}`)
       : null,
   ]);
-  if (state.view !== "investigate" || vid !== state.version || w !== state.window) return;
+  if (state.view !== "investigate" || vid !== state.version || w !== state.window
+    || filter !== state.eventFilter) return;
 
   withUnit($("i-requests"), fInt(m.request_count));
   $("i-throughput").textContent = `${fRps(m.throughput_rps)} req/s · last ${fWindow(w)}`;
@@ -515,7 +526,7 @@ async function refreshInvestigate() {
     yMax: recent.length ? Math.max(...recent.map((e) => e.latency_ms)) : 1,
     width: $("i-chart").clientWidth || 560, height: 140,
   }));
-  renderEventRows(recent.slice(0, 25));
+  renderEventRows(recent);
 
   if (cmp) renderCompare(cmp);
 }
@@ -524,7 +535,7 @@ function renderEventRows(events) {
   const body = $("i-events").tBodies[0];
   if (!events.length) {
     body.replaceChildren(h("tr", {}, h("td", { colspan: 5, class: "empty" },
-      `No events for this version in the last ${fWindow(state.window)}.`)));
+      `No ${state.eventFilter === "error" ? "errors" : "events"} for this version in the last ${fWindow(state.window)}.`)));
     return;
   }
   body.replaceChildren(...events.map((e) => h("tr", {},
@@ -716,12 +727,21 @@ const DEV_PANELS = {
     };
   },
   "i-events"() {
+    const v = state.version || "<version_id>";
+    const errors = state.eventFilter === "error";
+    const queries = errors
+      ? [q(1, ["FT.SEARCH", "idx:events",
+        `@version_id:{${escapeTag(v)}} @timestamp_ms:[${windowStart()} ${Date.now()}] @status:{error}`,
+        "NOCONTENT", "SORTBY", "timestamp_ms", "DESC", "LIMIT", 0, EVENTS_LIMIT, "DIALECT", 2]),
+      q(2, ["HGETALL", "event:<request_id>"], "per key returned by [1]")]
+      : eventQueries(v);
     return {
-      title: "Recent events",
-      queries: eventQueries(state.version || "<version_id>"),
+      title: errors ? "Recent events (errors)" : "Recent events",
+      queries,
       values: [{ rows: [
-        ["Chart points", `entries of [2] with timestamp_ms ≥ now − ${fWindow(state.window)}`],
-        ["Table rows", "newest 25 of those"],
+        ["Chart points", errors ? "events of [2]"
+          : `entries of [2] with timestamp_ms ≥ now − ${fWindow(state.window)}`],
+        ["Table rows", "all of those, newest first"],
         ["Time", "timestamp_ms  [2]"],
         ["Request", "request_id  [2]"],
         ["Latency", "latency_ms  [2]"],
@@ -751,7 +771,10 @@ const DEV_PANELS = {
       start_ms: windowStart(), end_ms: Date.now(),
       version_id: $("kw-scope").checked ? state.version : null,
     };
-    const filters = ["@status:{error}", `@error_message:${p.keyword}`];
+    // Mirrors error_keyword_terms in app/redis_events.py.
+    const terms = p.keyword.replace(/^[.,;:!?'"()[\]]+|[.,;:!?'"()[\]]+$/g, "")
+      .split(/[_-]/).map((t) => (t.length >= 2 ? `${t}*` : t)).join(" ");
+    const filters = ["@status:{error}", `@error_message:(${terms})`];
     if (p.version_id) filters.push(`@version_id:{${escapeTag(p.version_id)}}`);
     filters.push(`@timestamp_ms:[${p.start_ms} ${p.end_ms}]`);
     return {
@@ -835,6 +858,17 @@ function init() {
   $("i-version").addEventListener("change", (e) => navigate("investigate", e.target.value));
   $("a-version").addEventListener("change", (e) => { selectVersion(e.target.value); loadActivity(); });
   $("cmp-run").addEventListener("click", runCompare);
+  for (const b of $("event-filter").querySelectorAll("button")) {
+    b.addEventListener("click", () => {
+      state.eventFilter = b.dataset.filter;
+      for (const o of $("event-filter").querySelectorAll("button")) {
+        o.classList.toggle("active", o === b);
+        o.setAttribute("aria-pressed", o === b);
+      }
+      if (devPanel) renderDev();
+      refresh();
+    });
+  }
   $("search-form").addEventListener("submit", searchErrors);
   $("live").addEventListener("change", (e) => setLive(e.target.checked));
   $("dev").checked = localStorage.getItem(DEV_KEY) === "1";

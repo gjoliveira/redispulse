@@ -99,7 +99,13 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Recent events</h2>
-          <button type="button" class="dev-btn" data-dev="i-events" aria-label="Show the queries behind Recent events" title="Show queries">{ }</button>
+          <div class="head-tools">
+            <div class="segmented" role="group" aria-label="Show events" id="event-filter">
+              <button type="button" data-filter="all" class="active" aria-pressed="true">All</button>
+              <button type="button" data-filter="error" aria-pressed="false">Errors</button>
+            </div>
+            <button type="button" class="dev-btn" data-dev="i-events" aria-label="Show the queries behind Recent events" title="Show queries">{ }</button>
+          </div>
         </div>
         <div class="chart-box" id="i-chart"></div>
         <div class="scroll short">
@@ -123,7 +129,7 @@
         <section class="panel">
           <div class="panel-head"><h2>Error search</h2><button type="button" class="dev-btn" data-dev="errors" aria-label="Show the queries behind Error search" title="Show queries">{ }</button></div>
           <form class="row-controls" id="search-form">
-            <input type="text" id="kw" placeholder="e.g. timeout" autocomplete="off">
+            <input type="text" id="kw" placeholder="one word, e.g. timeout or rate" autocomplete="off">
             <label class="inline"><input type="checkbox" id="kw-scope" checked> this version only</label>
             <button type="submit" class="btn">Search</button>
           </form>

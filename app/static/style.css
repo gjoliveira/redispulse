@@ -62,6 +62,7 @@ body {
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   padding: 14px 16px; min-width: 0;
 }
+.head-tools { display: flex; align-items: center; gap: 8px; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .panel h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .hint { color: var(--muted); font-size: 12px; }

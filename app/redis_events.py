@@ -8,6 +8,18 @@ from redis.commands.search.query import Query
 from app.schemas import InferenceEvent
 from app.utils.time import now_ms, truncate_ms, redis_time_ms
 
+
+def error_keyword_terms(keyword: str) -> str:
+    """Redis Search terms for an error-message keyword.
+
+    Each part is a prefix match ("time" finds "timeout"), and "_" or "-"
+    split parts, so "rate_limit" finds "Rate limit exceeded". Redis Search
+    needs at least 2 characters for a prefix, so 1-character parts match
+    exactly.
+    """
+    parts = re.split(r"[_-]", keyword)
+    return " ".join(p + "*" if len(p) >= 2 else p for p in parts)
+
 MINUTE_MS = 60_000
 
 # Raw events (event Hashes and Stream entries) are kept for 24 hours.
@@ -345,7 +357,9 @@ class RedisEventStore:
         start_ms: int | None = None,
         end_ms: int | None = None,
     ) -> list[InferenceEvent]:
-        if not re.fullmatch(r"[A-Za-z0-9_]+", keyword):
+        # One keyword, ignoring surrounding punctuation ("timeout." -> "timeout").
+        keyword = keyword.strip().strip(".,;:!?'\"()[]")
+        if not re.fullmatch(r"[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*", keyword):
             raise ValueError("Keyword must be a single word")
 
         if not 1 <= limit <= 100:
@@ -353,7 +367,7 @@ class RedisEventStore:
 
         filters = [
             "@status:{error}",
-            f"@error_message:{keyword}",
+            f"@error_message:({error_keyword_terms(keyword)})",
         ]
 
         if version_id is not None:
